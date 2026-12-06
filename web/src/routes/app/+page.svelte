@@ -1081,7 +1081,11 @@
     if (guestRevealLabel) rows['Gallery opens'] = guestRevealLabel;
     if (guestDelivery === 'scheduled' && guestSendLabel) rows['Sent to guests'] = guestSendLabel;
     if (guestReminderOffered) rows['Day-before reminder'] = onOff(guestMailReminder);
-    if (planEditable) {
+    // Decided from editEvent HERE rather than read from the `planEditable` reactive: the "before"
+    // snapshot is taken inside loadForEdit, in the same tick editEvent is assigned, before any `$:`
+    // has re-run — so reading the reactive would leave the plan out of "before" and every plan
+    // change off the list.
+    if (editEvent && !editEvent.paid && (editEvent.amountDueCents ?? 0) > 0) {
       rows['Guests'] = `Up to ${maxGuests}`;
       rows['Shots each'] = String(maxPhotos);
       rows['Video'] = Number(videoSeconds) > 0 ? `${videoSeconds}-second clips` : 'Off';
@@ -1102,6 +1106,8 @@
     allowDownloads, noFlash, heartsEnabled, commentsEnabled, moderationEnabled, guestDelivery, guestMailThanks, guestMailReminder,
     guestReminderOffered, startDate, startTime, startFixed, startPreview,
     guestRevealLabel, guestSendLabel, options?.revealModes?.length ?? 0,
+    // The plan, which is on the list for an unpaid event (see editSummaryRows).
+    maxGuests, maxPhotos, videoSeconds, durationHours, retentionDays, framePackOn,
   ]);
   $: editAfter = editing && editEvent && editSig ? editSummaryRows() : {};
   $: editDiff = editing ? editChanges(editBefore, editAfter) : [];
