@@ -39,6 +39,11 @@
   let startFixed = false;
   /** The event as it was, labelled the way the last step shows it, for the change list. */
   let editBefore: Record<string, string> = {};
+  /** An UNPAID event's plan is still a draft: nothing has been bought, so guests, shots, video,
+   *  length, frames and photo storage are editable in BOTH directions, with the live price, exactly
+   *  as at creation. Once paid it locks, and only Upgrades can move it (up). */
+  $: planEditable = editing && !!editEvent && !editEvent.paid && (editEvent.amountDueCents ?? 0) > 0;
+  $: planLocked = editing && !planEditable;
   /** Where to send a host who wants the part of this they cannot change here. */
   $: upgradeHref = `/admin/${encodeURIComponent(editCode)}?upgrade=1#${encodeURIComponent(editOrg)}`;
   $: adminHref = `/admin/${encodeURIComponent(editCode)}#${encodeURIComponent(editOrg)}`;
@@ -67,7 +72,7 @@
   // `$: subCount = subsFor(step)` only ever recomputed when `step` changed, and billing arrives
   // from /api/config after first paint. The count stayed at its pre-billing value and step 1
   // silently lost its guests-and-price page.
-  $: subCount = subsFor(step, !!billing?.billingEnabled, editing);
+  $: subCount = subsFor(step, !!billing?.billingEnabled, planLocked);
   let sub = 1;
   // billing arrives from /api/config after first paint; a host standing on a page that just stopped
   // existing must not be stranded there.
@@ -148,7 +153,7 @@
   function prevStep() {
     markMailSeen();
     if (sub > 1) { sub -= 1; void scrollToStepTop(); return; }
-    if (step > 1) { step -= 1; sub = subsFor(step, !!billing?.billingEnabled, editing); void scrollToStepTop(); }
+    if (step > 1) { step -= 1; sub = subsFor(step, !!billing?.billingEnabled, planLocked); void scrollToStepTop(); }
   }
   /** The furthest step reached. Anything up to it has been filled in and can be jumped to. */
   let maxStep = 1;
@@ -1076,6 +1081,14 @@
     if (guestRevealLabel) rows['Gallery opens'] = guestRevealLabel;
     if (guestDelivery === 'scheduled' && guestSendLabel) rows['Sent to guests'] = guestSendLabel;
     if (guestReminderOffered) rows['Day-before reminder'] = onOff(guestMailReminder);
+    if (planEditable) {
+      rows['Guests'] = `Up to ${maxGuests}`;
+      rows['Shots each'] = String(maxPhotos);
+      rows['Video'] = Number(videoSeconds) > 0 ? `${videoSeconds}-second clips` : 'Off';
+      rows['How long it runs'] = (options?.durations ?? []).find((d) => Number(d.value) === Number(durationHours))?.label ?? `${durationHours}h`;
+      rows['Frame shapes'] = requestedAspects().length > 1 ? 'All shapes' : 'Square only';
+      rows['Photos kept'] = retentionLabel(Number(retentionDays));
+    }
     return rows;
   }
   // A primitive signature of everything the summary reads, exactly as the live quote above does it.
@@ -1093,7 +1106,7 @@
   $: editAfter = editing && editEvent && editSig ? editSummaryRows() : {};
   $: editDiff = editing ? editChanges(editBefore, editAfter) : [];
 
-  async function submitEdit() {
+  async function submitEdit(pay = false) {
     if (saving || !editEvent) return;
     if (!name.trim()) { showToast('Enter an event name', true); return; }
     // The same three guards submitCreate uses, and for the same reason: by the time Save is pressed
@@ -1136,7 +1149,23 @@
         // reset. prefillFromEvent() is where this arrived from.
         guestMailLive,
       }));
-      showToast('Saved');
+      // The plan goes AFTER the settings: a reschedule above moves the start, and the length is
+      // measured from wherever the start now is.
+      let dueCents = 0;
+      if (planEditable) {
+        const r = await postJson<{ amountDueCents: number }>('/api/billing/replan', {
+          joinCode: editCode, organizerCode: editOrg,
+          maxGuests, maxPhotos, aspectRatios: requestedAspects(), videoSeconds, durationHours, retentionDays,
+        });
+        dueCents = r.amountDueCents;
+      }
+      if (pay && dueCents > 0) {
+        track('checkout_started', { cents: dueCents, guests: Number(maxGuests) || 0, from: 'edit' }, editCode);
+        const { url } = await postJson<{ url: string }>('/api/billing/checkout', { joinCode: editCode, organizerCode: editOrg });
+        window.location.href = url;
+        return;
+      }
+      showToast(planEditable && dueCents === 0 ? 'Saved. Your event is free at this size, so it\'s active now.' : 'Saved');
       goto(adminHref);
     } catch (e) {
       showToast(e instanceof Error ? e.message : 'Save failed', true);
@@ -1246,7 +1275,7 @@
            place the gift is ever counted up. -->
       <!-- No running total on an edit. Nothing on these pages can add a penny to the event, so a
            price that never moves would be a number asking to be worried about. -->
-      {#if quote && !editing}
+      {#if quote && !planLocked}
         <div class="wiz-total" use:watchTotal>
           <span class="wt-l">Running total</span>
           {#if quote.requiresPayment}
@@ -1558,7 +1587,7 @@
             </span>
           </div>
         {/if}
-      {#if editing}
+      {#if planLocked}
         <!-- Shown, not hidden. Length is a paid entitlement and Settings deliberately preserves it
              across a reschedule — so offering the dropdown here would take an answer and drop it.
              Taking the question away instead would remove the sentence that explains what the
@@ -1599,7 +1628,7 @@
     <div class="card">
       <div class="card-title">Make it yours</div>
 
-      {#if editing}
+      {#if planLocked}
         <!-- The whole of this step is bought, so on an edit it becomes a reading page: what this
              event has, and what each one actually does. Nothing here submits anything. -->
         <p class="fx-intro">This is what your event includes, and what each one does. These are the
@@ -1615,7 +1644,7 @@
           works beautifully without any of it.</p>
       {/if}
 
-      {#if editing && billing?.billingEnabled}
+      {#if planLocked && billing?.billingEnabled}
         <!-- Step 1's guests-and-price page is dropped on an edit — it is the tier and the live
              quote, which is a page about buying, on a thing already bought. The NUMBER is still
              worth knowing, so it moves here with the rest of the entitlements. -->
@@ -1655,7 +1684,7 @@
                 in the gallery with the photos.</p>
             </div>
           </div>
-          {#if editing}
+          {#if planLocked}
             <p class="ro-line">
               {#if videoSeconds > 0}<b>{videoSeconds}-second clips</b><span class="ro-tag">included in your event</span>
               {:else}<b>Off</b><span class="ro-tag">photos only</span>{/if}
@@ -1702,7 +1731,7 @@
               night.</p>
           </div>
         </div>
-        {#if editing}
+        {#if planLocked}
           <p class="ro-line"><b>{maxPhotos} each</b><span class="ro-tag">included in your event</span></p>
           <p class="field-hint"><a href={upgradeHref}>Give everyone more in Upgrades →</a></p>
         {:else}
@@ -1744,15 +1773,15 @@
              the only thing they are here to show. -->
         <div class="shapes">
           {#each options?.aspectRatios ?? [] as a}
-            <span class="shape-cell" class:lit={shapeLit(a.value, framePackOn, selectedAspects, editing)}
+            <span class="shape-cell" class:lit={shapeLit(a.value, framePackOn, selectedAspects, planLocked)}
                   title={a.value === 'full' ? 'Full — no crop, whatever the phone gives' : a.label}>
-              <span class="shape" class:lit={shapeLit(a.value, framePackOn, selectedAspects, editing)}
+              <span class="shape" class:lit={shapeLit(a.value, framePackOn, selectedAspects, planLocked)}
                     class:open={a.value === 'full'} style={shapeStyle(a.value)}></span>
               <span class="shape-n">{shapeName(a.label)}</span>
             </span>
           {/each}
         </div>
-        {#if editing}
+        {#if planLocked}
           <!-- The drawing above is already the read-only answer: the shapes this event has are lit
                and the rest are not. All this line has to add is a name for the set and the way to
                change it. -->
@@ -1811,7 +1840,7 @@
             <div class="fx-say">
               <h2 class="fx-name" id="fx-retention">Keep them longer</h2>
               <p class="fx-copy">
-                {#if editing}
+                {#if planLocked}
                   After the event ends your photos stay up for a while, and then they are gone for
                   good — there is no copy anywhere else. This is that window.
                 {:else if billing?.billingEnabled}
@@ -1824,7 +1853,7 @@
               </p>
             </div>
           </div>
-          {#if editing}
+          {#if planLocked}
             <p class="ro-line"><b>{retentionLabel(retentionDays)} after it ends</b><span class="ro-tag">included in your event</span></p>
             {#if billing?.billingEnabled}
               <p class="field-hint"><a href={upgradeHref}>Keep them longer in Upgrades →</a></p>
@@ -2158,7 +2187,7 @@
 
     <!-- Last step already shows the itemised quote, so the pill would be repeating what is on
          screen. Everywhere else it is the only copy of the number in view. -->
-    {#if guided && quote && totalOut && step !== LAST_STEP && !editing}
+    {#if guided && quote && totalOut && step !== LAST_STEP && !planLocked}
       <button type="button" class="total-pill" on:click={backToTotal}
               aria-label="Running total, {quote.requiresPayment ? money(quote.amountCents) : 'free'} — scroll back to it">
         <span class="tp-l">Total</span>
@@ -2189,12 +2218,27 @@
         {#if startFixed}
           <p class="field-hint ec-foot">Your start time is locked and is not part of this save.</p>
         {/if}
-        <p class="field-hint ec-foot">Guest numbers, length, video, shapes, shots and how long
-          photos are kept aren't changed here — <a href={upgradeHref}>those live in Upgrades</a>.</p>
+        {#if planEditable}
+          {#if quote}
+            <p class="ec-total">{quote.requiresPayment ? `To pay: ${money(quote.amountCents)}` : 'Free at this size: your event becomes active as soon as you save.'}</p>
+          {/if}
+          <p class="field-hint ec-foot">This event hasn't been paid for yet, so you can change its plan
+            up or down. Once it's paid, it can only be upgraded.</p>
+        {:else}
+          <p class="field-hint ec-foot">Guest numbers, length, video, shapes, shots and how long
+            photos are kept aren't changed here — <a href={upgradeHref}>those live in Upgrades</a>.</p>
+        {/if}
       </div>
-      <button class="btn primary" on:click={submitEdit} disabled={saving}>
-        {saving ? 'Saving…' : 'Save changes'}
-      </button>
+      {#if planEditable && quote?.requiresPayment}
+        <button class="btn primary" on:click={() => submitEdit(true)} disabled={saving}>
+          {saving ? 'Saving…' : `Save and pay ${money(quote.amountCents)}`}
+        </button>
+        <button class="btn ghost signin-alt" on:click={() => submitEdit(false)} disabled={saving}>Save, and pay later</button>
+      {:else}
+        <button class="btn primary" on:click={() => submitEdit(false)} disabled={saving}>
+          {saving ? 'Saving…' : 'Save changes'}
+        </button>
+      {/if}
       <!-- A way out that is not a save. Most people who open this are here to read, and the only
            button on the page being one that writes to their live event is a poor reward for it. -->
       <a class="btn ghost signin-alt" href={adminHref}>← Back without saving</a>
@@ -3125,4 +3169,5 @@
   .ec-none { margin: 0; font-size: 0.85rem; line-height: 1.5; color: var(--text-muted); }
   .ec-foot { border-top: 1px solid var(--border); margin-top: 14px; padding-top: 10px; }
   .ec-foot + .ec-foot { border-top: 0; margin-top: 6px; padding-top: 0; }
+  .ec-total { margin: 14px 0 4px; font-weight: 800; font-size: 1.05rem; }
 </style>

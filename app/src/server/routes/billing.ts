@@ -1,11 +1,12 @@
 import { Router, type Request, type Response } from 'express';
 import { eq, and, or, sql } from 'drizzle-orm';
-import { billingEnabled, stripe, CURRENCY, publicBillingConfig, quote, brandingRemovable, BRANDING_REMOVAL_CENTS, customPlanError, eventQuote } from '../billing';
+import { billingEnabled, stripe, CURRENCY, publicBillingConfig, quote, brandingRemovable, BRANDING_REMOVAL_CENTS, customPlanError, eventQuote, RETENTION_PAID_DAYS, amountDueCents } from '../billing';
 import { db } from '../db';
 import { GUEST_SHOT_PACK, GUEST_SHOT_PACK_CENTS, GUEST_UPGRADE_CUTOFF_MS, effectiveMaxPhotos } from '../allowance';
 import { events, participants, processedStripeEvents } from '../schema';
 import { sendWelcome } from '../lifecycle';
 import { RETENTION_DAYS, purgeAtFor } from '../lib';
+import { sanitizeAspects } from './events';
 
 const router = Router();
 
@@ -216,6 +217,11 @@ router.post('/upgrade', async (req: Request, res: Response) => {
     : (evRows.find((e) => e.joinCode === joinCode.toUpperCase()) ?? evRows[0]);
   if (!event) return res.status(404).json({ error: 'Event not found' });
   if (event.organizerCode !== organizerCode) return res.status(403).json({ error: 'Invalid organizer code' });
+  // An upgrade prices the step up from what the event ALREADY HAS, which presumes it was paid for.
+  // On an unpaid event that presumption gave the plan away: an "upgrade" that changed nothing came
+  // to $0 and was applied with paid:true, and a small one charged only the step. Unpaid events
+  // change their plan in either direction through /replan and pay the full price at /checkout.
+  if (!event.paid) return res.status(409).json({ error: 'Finish paying for this event first. Until then you can change its plan in either direction from the event setup.' });
 
   let curAspects: string[] = ['1:1'];
   try { const p = JSON.parse(event.aspectRatios || '["1:1"]'); if (Array.isArray(p)) curAspects = p.map(String); } catch { /* default */ }
@@ -314,6 +320,67 @@ router.post('/upgrade', async (req: Request, res: Response) => {
     cancel_url: adminUrl,
   });
   res.json({ url: session.url, diffCents: diff });
+});
+
+// ── POST /api/billing/replan — change an UNPAID event's plan, up or down ─────────────────────
+// Body: { joinCode, organizerCode, maxGuests, maxPhotos, aspectRatios, videoSeconds, durationHours,
+// retentionDays } — the same fields, parsing and entitlement rules as creating the event. Nothing is
+// charged here: the event stays unpaid at its new price (or becomes active, if the new plan is free)
+// and the host pays the whole of it at /checkout. Refused once paid: a paid plan only goes up.
+router.post('/replan', async (req: Request, res: Response) => {
+  if (!billingEnabled) return res.status(400).json({ error: 'Billing is not enabled' });
+  const joinCode = String(req.body?.joinCode || '');
+  const organizerCode = String(req.body?.organizerCode || '');
+  if (!joinCode || !organizerCode) return res.status(400).json({ error: 'joinCode and organizerCode required' });
+  const evRows = await db.select().from(events).where(
+    or(eq(events.joinCode, joinCode.toUpperCase()), eq(events.slug, joinCode.toLowerCase())),
+  ).limit(2);
+  const event = evRows.length < 2 ? evRows[0]
+    : (evRows.find((e) => e.joinCode === joinCode.toUpperCase()) ?? evRows[0]);
+  if (!event) return res.status(404).json({ error: 'Event not found' });
+  if (event.organizerCode !== organizerCode) return res.status(403).json({ error: 'Invalid organizer code' });
+  if (event.paid || event.amountPaidCents > 0) return res.status(409).json({ error: 'This event is already paid for, so its plan can only be upgraded.' });
+  if (event.refundedAt) return res.status(409).json({ error: 'This event was refunded.' });
+  if (event.purgedAt || event.expiresAt <= Date.now()) return res.status(409).json({ error: 'This event has ended.' });
+
+  const b = req.body ?? {};
+  const reqGuests = Math.min(Math.max(parseInt(b.maxGuests, 10) || event.guestCap, 1), 1000);
+  const reqShots = Math.min(Math.max(parseInt(b.maxPhotos, 10) || event.maxPhotos, 1), 100);
+  const reqVideo = Math.max(0, parseInt(b.videoSeconds, 10) || 0);
+  const reqAspects = sanitizeAspects(b.aspectRatios);
+  const curDuration = Math.max(1, Math.round((event.expiresAt - event.startsAt) / 3_600_000));
+  const reqDuration = Math.max(1, parseFloat(b.durationHours) || curDuration);
+  const reqRetention = Math.min(Math.max(parseInt(b.retentionDays, 10) || event.retentionDays, 1), 366);
+  const q = quote({ maxGuests: reqGuests, maxPhotos: reqShots, aspectRatios: reqAspects, videoSeconds: reqVideo, durationHours: reqDuration, retentionDays: reqRetention });
+  if (q.tier === 'custom') return res.status(400).json({ error: customPlanError(q) });
+
+  // Exactly what creation stores for the same answers (routes/events.ts), so an event re-planned to
+  // a configuration is indistinguishable from one created with it.
+  const retentionDays = Math.max(q.retentionDays, q.tier === 'paid' ? RETENTION_PAID_DAYS : 0);
+  const expiresAt = event.startsAt + Math.round(reqDuration * 3_600_000);
+  const nowFree = !q.requiresPayment;
+  await db.update(events).set({
+    guestCap: reqGuests, maxPhotos: q.maxPhotos, videoSeconds: q.videoSeconds,
+    aspectRatios: JSON.stringify(q.aspectRatios), retentionDays, expiresAt,
+    purgeAt: purgeAtFor(expiresAt, retentionDays),
+    // A plan that no longer needs paying for is active at once, exactly as it would have been had it
+    // been created that way.
+    ...(nowFree ? { paid: true } : {}),
+  }).where(and(eq(events.id, event.id), eq(events.paid, false)));
+
+  // A checkout opened for the OLD plan must not be paid afterwards: the webhook marks the event paid
+  // at whatever that session charged. Best effort — sessions also lapse by themselves after 24h.
+  if (stripe) {
+    try {
+      const since = Math.floor(Date.now() / 1000) - 25 * 3600;
+      for await (const cs of stripe.checkout.sessions.list({ status: 'open', created: { gte: since }, limit: 100 })) {
+        if (cs.metadata?.eventId === event.id && cs.metadata?.kind === 'event') await stripe.checkout.sessions.expire(cs.id);
+      }
+    } catch (e) { console.warn(`[billing] replan ${event.joinCode}: could not expire old checkouts: ${(e as Error).message}`); }
+  }
+
+  const [after] = await db.select().from(events).where(eq(events.id, event.id));
+  res.json({ ok: true, paid: !!after?.paid, amountDueCents: after ? amountDueCents(after) : 0 });
 });
 
 // ── POST /api/billing/branding-removal — buy the $1 "remove Snapdini slideshow frames" add-on ──

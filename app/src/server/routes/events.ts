@@ -50,7 +50,7 @@ const DEMO_VIDEO_SECONDS = 10;
 const VALID_ASPECTS = options.aspectRatios.map((a) => a.value);
 const VALID_MODES = options.themeModes.map((m) => m.value);
 const VALID_FONTS = options.fonts.map((f) => f.stack);
-function sanitizeAspects(arr: unknown): string[] {
+export function sanitizeAspects(arr: unknown): string[] {
   const a = Array.isArray(arr) ? arr.filter((v) => VALID_ASPECTS.includes(v)) : [];
   return a.length ? Array.from(new Set(a)) : ['1:1'];
 }
