@@ -2059,7 +2059,10 @@
         {:else}
           <div class="ub-text"><b>Not active yet: payment not completed</b>
             <span>Guests who scan your QR code can't join until the {moneyAud(amountDue)} payment for this event is complete. Your poster, QR code and settings stay as they are.</span></div>
-          <button class="btn ub-btn" on:click={finishPayment} disabled={payBusy || locked}>{payBusy ? 'Opening checkout…' : `Finish payment · ${moneyAud(amountDue)}`}</button>
+          <div class="ub-acts">
+            <button class="btn ub-btn" on:click={finishPayment} disabled={payBusy || locked}>{payBusy ? 'Opening checkout…' : `Finish payment · ${moneyAud(amountDue)}`}</button>
+            <a class="ub-alt" href={`/app?edit=${code}#${encodeURIComponent(orgCode || ev?.organizerCode || '')}`}>Change plan first</a>
+          </div>
         {/if}
       </div>
     {/if}
@@ -2125,11 +2128,22 @@
                event. It used to sit open at the bottom of every visit whether or not the host had
                come to buy anything — a permanent shop front under the controls. Now it is a door
                like the rest, and the host decides when to walk through it. -->
+          {#if amountDue > 0}
+            <!-- Unpaid: nothing has been bought, so the plan moves in either direction, in the setup
+                 walk-through with the live price. Upgrades price a step up from a PAID plan and are
+                 refused until there is one. -->
+            <button class="hub-tile wide" on:click={() => goto(`/app?edit=${code}#${encodeURIComponent(orgCode || ev?.organizerCode || '')}`)}>
+              <span class="hub-i" aria-hidden="true">✏️</span>
+              <span class="hub-t">Change your plan</span>
+              <span class="hub-d">More or fewer guests, shots, video, or photo storage, before you pay</span>
+            </button>
+          {:else}
           <button class="hub-tile wide" on:click={() => (section = 'upgrade')}>
             <span class="hub-i" aria-hidden="true">{SECTION_META.upgrade.icon}</span>
             <span class="hub-t">{SECTION_META.upgrade.title}</span>
             <span class="hub-d">More guests, more shots, longer video, keep the photos for longer</span>
           </button>
+          {/if}
         {/if}
       </div>
 
@@ -3212,6 +3226,15 @@
           starts a payment against the owner's account. Take control in the bar above if you really
           mean to buy something on their behalf.</p>
       </div>
+    {:else if section === 'upgrade' && billing && ev && amountDue > 0}
+      <!-- Unpaid: there is no paid plan to step up from (the server refuses), and the plan is still
+           editable in BOTH directions — so this section sends the host there instead. -->
+      <div class="card">
+        <div class="card-title">{SECTION_META.upgrade.icon} {SECTION_META.upgrade.title}</div>
+        <p class="muted small" style="margin:0 0 12px">This event hasn't been paid for yet, so you can
+          still change its plan in either direction: more or fewer guests, shots, video or photo storage.</p>
+        <button class="btn" on:click={() => goto(`/app?edit=${code}#${encodeURIComponent(orgCode || ev?.organizerCode || '')}`)}>Change your plan</button>
+      </div>
     {:else if section === 'upgrade' && billing && ev}
       <!-- Remount the panel when the SAVED entitlement changes (e.g. after Save settings) so its
            baseline + quote recompute and reflect what was just added (frame shapes, etc.). -->
@@ -4031,6 +4054,8 @@
     border: 1px solid #ea580c; color: #fed7aa; font-size: 0.92rem; line-height: 1.45; }
   .unpaid-note .linkish { background: none; border: none; padding: 0; color: #fdba74; font-weight: 700;
     text-decoration: underline; cursor: pointer; font: inherit; }
+  .unpaid-banner .ub-acts { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+  .unpaid-banner .ub-alt { color: #fdba74; font-size: 0.88rem; text-decoration: underline; }
   .hub-badge.warn { background: rgba(234, 88, 12, 0.22); color: #fdba74; }
   .b-unpaid { background: #3a2210; color: #fdba74; }
 </style>
