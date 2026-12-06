@@ -405,7 +405,7 @@ export function paymentReminderEmail(v: PaymentReminderView): LifecycleMessage {
     ]),
     p('It takes a minute: open your event, press <b>Finish payment</b>, and it goes live straight away. Your poster, QR code and settings all stay exactly as they are.'),
     btn('Finish payment', v.payUrl),
-    sign('If something went wrong at checkout, or you\'d like to change the plan first, just reply and we\'ll sort it out.'),
+    sign('Everything for your event is on its page. If the checkout itself gave you trouble, reply to this email and we\'ll help.'),
   ].join('');
   const text = textEmail([
     v.final ? 'Your event isn\'t active yet' : 'One step left: payment',
@@ -416,7 +416,7 @@ export function paymentReminderEmail(v: PaymentReminderView): LifecycleMessage {
     `Event: ${v.eventName}\nWhen: ${v.datesLabel}\nGuests: up to ${v.guestCap}\nTo pay: ${v.amountLabel}`,
     'It takes a minute: open your event, press Finish payment, and it goes live straight away. Your poster, QR code and settings all stay exactly as they are.',
     textLink('Finish payment', v.payUrl),
-    signText('If something went wrong at checkout, or you\'d like to change the plan first, just reply and we\'ll sort it out.'),
+    signText('Everything for your event is on its page. If the checkout itself gave you trouble, reply to this email and we\'ll help.'),
   ], []);
   return { subject, preheader, html: shell(preheader, inner), text };
 }
