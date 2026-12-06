@@ -632,7 +632,7 @@
                   </td>
                   <!-- `paid` is true for demos too (they bypass billing), so a tick here read as a
                        sale. Show the amount actually taken, and label demos as what they are. -->
-                  <td>{!e.owner ? 'Demo' : e.amount_paid_cents > 0 ? `$${(e.amount_paid_cents / 100).toFixed(2)}${e.refunded_at ? ' (refunded)' : ''}` : '—'}</td>
+                  <td>{#if !e.owner}Demo{:else if e.amount_paid_cents > 0}${(e.amount_paid_cents / 100).toFixed(2)}{e.refunded_at ? ' (refunded)' : ''}{:else if e.amount_due_cents > 0}<span class="unpaid" title="Booked on a paid plan, checkout never finished: guests can't join until it's paid">Unpaid · ${(e.amount_due_cents / 100).toFixed(2)} due</span>{:else}—{/if}</td>
                   <td class="stacked">
                     <div class="ev-status {evState(e)}">{evStatus(e)}</div>
                     <div class="purge-line">{purgeInfo(e)}</div>
@@ -1190,4 +1190,5 @@
   table.inner { width: 100%; margin: 2px 0; font-size: 0.82rem; }
   tr.drill > td { background: var(--surface, #faf9f7); padding: 6px 10px; }
   .linklike { background: none; border: none; color: var(--accent, #b8860b); cursor: pointer; font: inherit; text-decoration: underline; padding: 0; }
+  .unpaid { color: #b45309; font-weight: 600; white-space: nowrap; }
 </style>

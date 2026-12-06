@@ -19,7 +19,7 @@ import { normaliseAddress } from '../delivery';
 import { referrerFromCookie, isSelfReferral } from '../referrals';
 import { startSlideshow, slideshowInfo, toggleSlideshowFavourite, deleteSlideshow, slideshowFile, streamSlideshow1080 } from '../slideshow';
 import { media, withLocalFile } from '../media';
-import { billingEnabled, quote, FREE_ALL_GUESTS, brandingRemovable, RETENTION_PAID_DAYS, customPlanError } from '../billing';
+import { billingEnabled, quote, amountDueCents, FREE_ALL_GUESTS, brandingRemovable, RETENTION_PAID_DAYS, customPlanError } from '../billing';
 import { sendWelcome } from '../lifecycle';
 import options from '../options';
 import { REVEAL_CUSTOM, ceilToRevealTick, clampRevealAt, revealInstantRefusal, zonedWallTimeToMs } from '../../../../shared/reveal';
@@ -50,7 +50,7 @@ const DEMO_VIDEO_SECONDS = 10;
 const VALID_ASPECTS = options.aspectRatios.map((a) => a.value);
 const VALID_MODES = options.themeModes.map((m) => m.value);
 const VALID_FONTS = options.fonts.map((f) => f.stack);
-function sanitizeAspects(arr: unknown): string[] {
+export function sanitizeAspects(arr: unknown): string[] {
   const a = Array.isArray(arr) ? arr.filter((v) => VALID_ASPECTS.includes(v)) : [];
   return a.length ? Array.from(new Set(a)) : ['1:1'];
 }
@@ -1004,6 +1004,9 @@ router.get('/:joinCode/admin', requireOrganizer, async (req: Request, res: Respo
     retentionDays:  ev.retentionDays,
     paid:           !!ev.paid,
     amountPaidCents: ev.amountPaidCents,
+    // What still has to be paid before guests can join (0 when paid / free / billing off). The host
+    // page shows a "finish payment" banner on it; before 1.5.18 nothing told the host at all.
+    amountDueCents: amountDueCents(ev),
     // ── Guest delivery (0046) — current state, for the settings screen ──────
     guestDelivery:      ev.guestDelivery,
     // The scope a send would ACTUALLY use: 'favourites_manual' is a scope as much as a mode, and a
