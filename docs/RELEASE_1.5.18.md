@@ -54,5 +54,7 @@ Migration `0075_payment_reminders` adds two nullable columns to `events`. New op
 ## Upgrade
 
 Use the normal upgrade procedure and version `1.5.18`. Replace both app and web images; the
-migration runs on boot. Add `PAYMENT_REMINDER_EMAILS=1` to `.env` when ready to send reminders (run
+migration runs on boot. If your compose file is a local copy rather than the repository's, add
+`- PAYMENT_REMINDER_EMAILS=${PAYMENT_REMINDER_EMAILS:-}` to the app's `environment:` list (each variable
+is passed explicitly). Add `PAYMENT_REMINDER_EMAILS=1` to `.env` when ready to send reminders (run
 `--list` first: every currently unpaid event that is due one is emailed on the next sweep).
