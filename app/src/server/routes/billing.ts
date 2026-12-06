@@ -1,6 +1,6 @@
 import { Router, type Request, type Response } from 'express';
 import { eq, and, or, sql } from 'drizzle-orm';
-import { billingEnabled, stripe, CURRENCY, publicBillingConfig, quote, brandingRemovable, BRANDING_REMOVAL_CENTS, customPlanError } from '../billing';
+import { billingEnabled, stripe, CURRENCY, publicBillingConfig, quote, brandingRemovable, BRANDING_REMOVAL_CENTS, customPlanError, eventQuote } from '../billing';
 import { db } from '../db';
 import { GUEST_SHOT_PACK, GUEST_SHOT_PACK_CENTS, GUEST_UPGRADE_CUTOFF_MS, effectiveMaxPhotos } from '../allowance';
 import { events, participants, processedStripeEvents } from '../schema';
@@ -168,10 +168,8 @@ router.post('/checkout', async (req: Request, res: Response) => {
   if (!event) return res.status(404).json({ error: 'Event not found' });
   if (event.organizerCode !== organizerCode) return res.status(403).json({ error: 'Invalid organizer code' });
 
-  let aspectRatios: string[] = ['1:1'];
-  try { const p = JSON.parse(event.aspectRatios || '["1:1"]'); if (Array.isArray(p)) aspectRatios = p.map(String); } catch { /* keep default */ }
   const durationHours = Math.max(1, Math.round((event.expiresAt - event.startsAt) / 3_600_000));
-  const q = quote({ maxGuests: event.guestCap, maxPhotos: event.maxPhotos, aspectRatios, videoSeconds: event.videoSeconds, durationHours, retentionDays: event.retentionDays });
+  const q = eventQuote(event);
   if (!q.requiresPayment) return res.status(400).json({ error: 'This event does not require payment' });
   if (event.paid) return res.status(409).json({ error: 'This event is already paid' });
 

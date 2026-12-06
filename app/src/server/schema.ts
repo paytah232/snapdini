@@ -145,6 +145,8 @@ export const events = pgTable('events', {
   welcomeSentAt: ms('welcome_sent_at'),
   checkinSentAt: ms('checkin_sent_at'),
   feedbackSentAt: ms('feedback_sent_at'),
+  paymentReminderSentAt: ms('payment_reminder_sent_at'),            // unpaid-event reminder, a day after booking (0075)
+  paymentFinalReminderSentAt: ms('payment_final_reminder_sent_at'),  // …and the last one, inside 3 days of the start
   surveyToken: text('survey_token'),                        // unguessable token for the post-event survey page
   stripePaymentIntent: text('stripe_payment_intent'),       // captured at payment; enables one-click refund
   refundedAt: ms('refunded_at'),                            // set when the operator refunds the event

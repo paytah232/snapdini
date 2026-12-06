@@ -4,7 +4,7 @@
   import { goto, replaceState } from '$app/navigation';
   import { track } from '$lib/analytics';
   import { dep } from '$lib/reactive';
-  import { getConfig, getMe, api, ApiError } from '$lib/api';
+  import { getConfig, getMe, api, ApiError, postJson } from '$lib/api';
   import { firePurchase, fireLead, purchaseTracked, leadTracked } from '$lib/adtracking';
   import {
     getAdmin, getEvent, saveSettings, setReveal, toggleLock, deleteEvent,
@@ -614,9 +614,41 @@
   }
 
   // ── Status badge ─────────────────────────────────────────────────────────
+  // ── Unpaid: booked on a paid plan, checkout never finished ─────────────────
+  // Until it is paid every guest who scans the QR is refused ("isn't active yet"). Before 1.5.18
+  // this page said nothing about it, and a host could design and print a poster for an event no
+  // guest could join. So it is the first thing on the page, and the poster and share screens repeat it.
+  $: amountDue = ev?.amountDueCents ?? 0;
+  /** Back from Stripe: the webhook may land a few seconds after the redirect, so for a short while
+   *  the event still reads unpaid. Say "confirming" rather than "not active" while that settles. */
+  let confirmingPayment = false;
+  let payBusy = false;
+  const moneyAud = (c: number) => `$${(c / 100).toFixed(2)}`;
+  // Re-ask a few times while the webhook settles, so the banner clears by itself.
+  let confirmTries = 0;
+  $: if (confirmingPayment && ev && amountDue > 0 && confirmTries < 10) {
+    const n = ++confirmTries;
+    setTimeout(() => { if (confirmTries === n) void loadEvent().catch(() => {}); }, 3000);
+  }
+  $: if (confirmingPayment && ev && amountDue === 0) confirmingPayment = false;
+  async function finishPayment() {
+    const oc = orgCode || ev?.organizerCode || '';
+    if (!oc) { showToast('Only the event owner can complete the payment. Ask them to sign in and finish it.', true); return; }
+    payBusy = true;
+    try {
+      track('checkout_started', { cents: amountDue, guests: ev?.guestCap ?? 0, from: 'unpaid_banner' }, code);
+      const { url } = await postJson<{ url: string }>('/api/billing/checkout', { joinCode: code, organizerCode: oc });
+      location.href = url;
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : 'Could not start the payment', true);
+      payBusy = false;
+    }
+  }
+
   $: statusBadge = (() => {
     if (!ev) return null;
     const expired = ev.expiresAt && Date.now() > ev.expiresAt;
+    if ((ev.amountDueCents ?? 0) > 0 && !(ev.expiresAt && Date.now() > ev.expiresAt)) return { label: '⚠️ Awaiting payment', cls: 'b-unpaid' };
     if (ev.isLocked) return { label: '🔒 Locked', cls: 'b-lock' };
     if (expired) return { label: 'Ended', cls: 'b-end' };
     if (ev.isUpcoming) return { label: '⏰ Upcoming', cls: 'b-soon' };
@@ -667,6 +699,7 @@
     const upgradedReturn = sp.get('upgraded') === '1';
     const createdReturn = sp.get('created') === '1';
     if (createdReturn) welcome = { title: 'Your event is live! 🎉', sub: 'Share the link or QR below with your guests. Customise the theme, reveal mode and more right here whenever you like.' };
+    if (paidReturn) confirmingPayment = true;
     else if (paidReturn) welcome = { title: 'Payment received — your event is active! 🎉', sub: 'Share the link or QR below with your guests. Everything you paid for is unlocked.' };
     else if (upgradedReturn) welcome = { title: 'Upgrade applied! 🎉', sub: 'Your event now includes the extra capacity. Nothing else to do — carry on.' };
     // ── Marketing conversions ──
@@ -2018,6 +2051,19 @@
       <a class="btn ghost sm" href={joinUrl}>📷 Camera</a>
     </div>
 
+    {#if amountDue > 0 && !isExpired}
+      <div class="unpaid-banner" role="alert">
+        {#if confirmingPayment}
+          <div class="ub-text"><b>Confirming your payment…</b>
+            <span>Stripe can take a few seconds to tell us. Refresh in a moment; if this stays, reply to your receipt email and we'll sort it out.</span></div>
+        {:else}
+          <div class="ub-text"><b>Not active yet: payment not completed</b>
+            <span>Guests who scan your QR code can't join until the {moneyAud(amountDue)} payment for this event is complete. Your poster, QR code and settings stay as they are.</span></div>
+          <button class="btn ub-btn" on:click={finishPayment} disabled={payBusy || locked}>{payBusy ? 'Opening checkout…' : `Finish payment · ${moneyAud(amountDue)}`}</button>
+        {/if}
+      </div>
+    {/if}
+
     <!-- Stats -->
     <div class="stat-grid">
       <div class="stat"><b>{ev.participantCount || 0}</b><span>Participants</span></div>
@@ -2044,6 +2090,7 @@
           <span class="hub-i" aria-hidden="true">🎩</span>
           <span class="hub-t">Poster</span>
           <span class="hub-d">{ev?.posterConfig ? 'Open your saved design' : 'Design the poster guests scan'}</span>
+          {#if amountDue > 0 && !isExpired}<span class="hub-badge warn">Guests can't join until paid</span>{/if}
         </button>
         <button class="hub-tile" on:click={() => (section = 'photos')}>
           <span class="hub-i" aria-hidden="true">{SECTION_META.photos.icon}</span>
@@ -2124,6 +2171,10 @@
     <!-- Invite -->
     <div class="card" class:sec-hide={section !== 'share'}>
       <div class="card-title">Share &amp; invite</div>
+      {#if amountDue > 0 && !isExpired && !confirmingPayment}
+        <p class="unpaid-note">⚠️ This QR code and link won't let guests in until the payment is complete.
+          <button class="linkish" on:click={finishPayment} disabled={payBusy || locked}>Finish payment</button></p>
+      {/if}
       <div class="qr-block">
         {#if qrCode}
           <!-- The download sits ON the code rather than in a button below it, because that is where
@@ -3968,4 +4019,18 @@
   .rerun-why { margin: 0 0 16px; line-height: 1.45; }
   /* A scroll target with no box. .wrap is a flex column with a 16px gap, so an empty child would
      otherwise open a 32px hole between two cards; the negative margin gives that gap back. */
+  /* Unpaid event (1.5.18). Warm amber on the page's dark ground: a warning, not an error. */
+  .unpaid-banner { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; justify-content: space-between;
+    margin: 0 0 16px; padding: 14px 16px; border-radius: 12px;
+    background: rgba(234, 88, 12, 0.14); border: 1px solid #ea580c; color: #fed7aa; }
+  .unpaid-banner b { color: #ffedd5; font-size: 1.02rem; }
+  .unpaid-banner .ub-text { display: flex; flex-direction: column; gap: 4px; flex: 1 1 260px; min-width: 0; }
+  .unpaid-banner .ub-text span { font-size: 0.92rem; line-height: 1.45; }
+  .unpaid-banner .ub-btn { background: #ea580c; color: #fff; border: none; white-space: nowrap; }
+  .unpaid-note { margin: 0 0 12px; padding: 10px 12px; border-radius: 10px; background: rgba(234, 88, 12, 0.14);
+    border: 1px solid #ea580c; color: #fed7aa; font-size: 0.92rem; line-height: 1.45; }
+  .unpaid-note .linkish { background: none; border: none; padding: 0; color: #fdba74; font-weight: 700;
+    text-decoration: underline; cursor: pointer; font: inherit; }
+  .hub-badge.warn { background: rgba(234, 88, 12, 0.22); color: #fdba74; }
+  .b-unpaid { background: #3a2210; color: #fdba74; }
 </style>

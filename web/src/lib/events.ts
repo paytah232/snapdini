@@ -127,6 +127,8 @@ export interface AdminEvent extends Omit<PublicEvent, 'participantCount'>, Guest
   emailEnabled: boolean;
   // entitlement (upgrades)
   guestCap: number; videoSeconds: number; retentionDays: number; paid: boolean; amountPaidCents: number;
+  /** Still owed before guests can join; 0 when paid, free-tier or billing is off. */
+  amountDueCents?: number;
   posterConfig: Record<string, unknown> | null; purged: boolean;
   /** What kind of event the host chose in their theming. Null = they never said, which means
    *  the general mission pack. */

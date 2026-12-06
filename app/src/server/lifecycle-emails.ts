@@ -369,3 +369,54 @@ export function surveyEmail(v: LifecycleView): LifecycleMessage {
 
   return { subject, preheader, html: shell(preheader, inner, v.unsubUrl), text };
 }
+
+// ── PAYMENT REMINDER (event booked on a paid plan, checkout never finished) ───
+// A service message, not marketing: the host set up an event and it will not work until it is paid
+// for. Every guest who scans the QR is refused with "isn't active yet". So it says that plainly,
+// once a day after booking and once more inside the last three days, and carries no unsubscribe.
+// The link has no organizer code in it (an emailed code is a bearer credential): the host signs in.
+export interface PaymentReminderView {
+  ownerName: string;
+  eventName: string;
+  datesLabel: string;
+  guestCap: number;
+  amountLabel: string;               // e.g. "A$90.00"
+  payUrl: string;                    // the host's event page, which carries the pay button
+  final: boolean;                    // the last reminder, inside 3 days of the start
+}
+
+export function paymentReminderEmail(v: PaymentReminderView): LifecycleMessage {
+  const subject = v.final
+    ? `${v.eventName} starts soon, and guests can't join yet`
+    : `Finish setting up ${v.eventName}`;
+  const preheader = `Your event isn't active yet. Guests who scan the QR can't join until the ${v.amountLabel} payment is complete.`;
+  const lead = v.final
+    ? `<b style="color:${C.head}">${esc(v.eventName)}</b> is on ${esc(v.datesLabel)}, but it isn't active yet: the payment for it was never completed. Until it is, guests who scan your QR code will be told the event isn't ready and won't be able to join.`
+    : `Thanks for setting up <b style="color:${C.head}">${esc(v.eventName)}</b> for ${esc(v.datesLabel)}. It looks like the checkout wasn't finished, so the event isn't active yet. Until it is, guests who scan your QR code won't be able to join.`;
+  const inner = [
+    h2(v.final ? 'Your event isn\'t active yet' : 'One step left: payment'),
+    p(hi(v.ownerName), true),
+    p(lead),
+    rollCard([
+      ['🎉', 'Event', esc(v.eventName)],
+      ['📅', 'When', esc(v.datesLabel)],
+      ['👥', 'Guests', `up to ${v.guestCap}`],
+      ['💳', 'To pay', esc(v.amountLabel)],
+    ]),
+    p('It takes a minute: open your event, press <b>Finish payment</b>, and it goes live straight away. Your poster, QR code and settings all stay exactly as they are.'),
+    btn('Finish payment', v.payUrl),
+    sign('If something went wrong at checkout, or you\'d like to change the plan first, just reply and we\'ll sort it out.'),
+  ].join('');
+  const text = textEmail([
+    v.final ? 'Your event isn\'t active yet' : 'One step left: payment',
+    hiText(v.ownerName),
+    v.final
+      ? `${v.eventName} is on ${v.datesLabel}, but it isn't active yet: the payment for it was never completed. Until it is, guests who scan your QR code will be told the event isn't ready and won't be able to join.`
+      : `Thanks for setting up ${v.eventName} for ${v.datesLabel}. It looks like the checkout wasn't finished, so the event isn't active yet. Until it is, guests who scan your QR code won't be able to join.`,
+    `Event: ${v.eventName}\nWhen: ${v.datesLabel}\nGuests: up to ${v.guestCap}\nTo pay: ${v.amountLabel}`,
+    'It takes a minute: open your event, press Finish payment, and it goes live straight away. Your poster, QR code and settings all stay exactly as they are.',
+    textLink('Finish payment', v.payUrl),
+    signText('If something went wrong at checkout, or you\'d like to change the plan first, just reply and we\'ll sort it out.'),
+  ], []);
+  return { subject, preheader, html: shell(preheader, inner), text };
+}

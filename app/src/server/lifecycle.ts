@@ -3,7 +3,8 @@ import { randomBytes } from 'crypto';
 import { db } from './db';
 import { events, photos, users } from './schema';
 import * as email from './email';
-import { welcomeEmail, checkinEmail, surveyEmail, accountWelcomeEmail, activationNudgeEmail, type LifecycleView } from './lifecycle-emails';
+import { welcomeEmail, checkinEmail, surveyEmail, accountWelcomeEmail, activationNudgeEmail, paymentReminderEmail, type LifecycleView } from './lifecycle-emails';
+import { amountDueCents, CURRENCY } from './billing';
 import { ensureHostReward } from './host-reward';
 import { optionalSendDecision, prefsUrlFor } from './email-prefs';
 import { guestSweep } from './guest-delivery';
@@ -25,6 +26,57 @@ const SURVEY_DELAY_MS = 3 * DAY;               // survey goes 3 days after the e
 const SLIDESHOW_MIN_PHOTOS = 8;                // below this there is no slideshow worth making
 
 const enabled = () => process.env.LIFECYCLE_EMAILS === '1';
+// Its own switch on top of LIFECYCLE_EMAILS: turning it on sends to every upcoming unpaid event at
+// once, so it is switched on deliberately, after the list has been looked at (scripts/payment-reminders.ts).
+const paymentRemindersEnabled = () => process.env.PAYMENT_REMINDER_EMAILS === '1';
+
+const PAY_FIRST_AFTER_MS = DAY;                 // first reminder a day after booking…
+const PAY_FINAL_WINDOW_MS = 3 * DAY;            // …the final one inside the last 3 days before the start
+const PAY_MIN_SINCE_CREATE_MS = 2 * 60 * 60 * 1000; // never while they may still be at the checkout
+const PAY_MIN_GAP_MS = 20 * 60 * 60 * 1000;     // and never two reminders within the same day
+
+type PayRow = { ownerUserId: string | null; paid: boolean; refundedAt: number | null; purgedAt: number | null;
+  createdAt: number; startsAt: number; expiresAt: number;
+  paymentReminderSentAt: number | null; paymentFinalReminderSentAt: number | null };
+
+/** Which payment reminder an event is due, if any. Pure, so the timing rules are testable.
+ *  `dueCents` is amountDueCents(ev): 0 for paid, free-tier, refunded or billing-off events. */
+export function paymentReminderDue(ev: PayRow, dueCents: number, now = Date.now()): 'first' | 'final' | null {
+  if (!ev.ownerUserId || ev.paid || ev.refundedAt || ev.purgedAt || dueCents <= 0) return null;
+  if (ev.expiresAt <= now) return null;                         // over: nothing left to pay for
+  if (now - ev.createdAt < PAY_MIN_SINCE_CREATE_MS) return null;
+  if (ev.paymentFinalReminderSentAt) return null;
+  const inFinalWindow = ev.startsAt - now <= PAY_FINAL_WINDOW_MS;
+  if (inFinalWindow) {
+    if (ev.paymentReminderSentAt && now - ev.paymentReminderSentAt < PAY_MIN_GAP_MS) return null;
+    return 'final';
+  }
+  if (!ev.paymentReminderSentAt && now - ev.createdAt >= PAY_FIRST_AFTER_MS) return 'first';
+  return null;
+}
+
+const moneyLabel = (cents: number) =>
+  new Intl.NumberFormat('en-AU', { style: 'currency', currency: CURRENCY.toUpperCase() }).format(cents / 100)
+    .replace(/^\$/, CURRENCY === 'aud' ? 'A$' : '$');
+
+/** The reminder for one event, built from the live row. Exported for the review/test script, so
+ *  the test email is the same message a host would get, not a mock-up of it. */
+export async function buildPaymentReminder(eventId: string, final: boolean) {
+  const [row] = await db.select({ ev: events, email: users.email, name: users.displayName })
+    .from(events).innerJoin(users, eq(users.id, events.ownerUserId)).where(eq(events.id, eventId));
+  if (!row) return null;
+  const due = amountDueCents(row.ev);
+  const mail = paymentReminderEmail({
+    ownerName: firstName(row.name, row.email),
+    eventName: row.ev.name,
+    datesLabel: datesLabel(row.ev.startsAt, row.ev.expiresAt, row.ev.timezone),
+    guestCap: row.ev.guestCap,
+    amountLabel: moneyLabel(due),
+    payUrl: `${BASE()}/admin/${row.ev.joinCode}?pay=1`,
+    final,
+  });
+  return { ...mail, to: row.email, dueCents: due };
+}
 const BASE = () => (process.env.BASE_URL || 'https://snapdini.com').replace(/\/$/, '');
 const excludeList = () => (process.env.ANALYTICS_EXCLUDE_EMAILS || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
 
@@ -186,6 +238,9 @@ async function sweep(): Promise<void> {
     sql`${events.startsAt} - ${events.createdAt} >= ${CHECKIN_MIN_LEAD_MS}`,
   ));
   for (const ev of checkinCandidates) {
+    // An unpaid event refuses every guest, so "nearly there, you're all set" would be untrue. Not
+    // claimed, so the check-in still goes if they pay in time; the payment reminder covers it meanwhile.
+    if (amountDueCents(ev) > 0) continue;
     const info = await eventWithOwner(ev.id);
     if (!info) { await db.update(events).set({ checkinSentAt: now }).where(eq(events.id, ev.id)); continue; } // internal/demo → mark to skip forever
     const claimed = await db.update(events).set({ checkinSentAt: now })
@@ -194,6 +249,43 @@ async function sweep(): Promise<void> {
     const mail = checkinEmail(buildView(info.ev, info.ownerName));
     try { await email.sendMail({ to: info.ownerEmail, subject: mail.subject, html: mail.html, text: mail.text, replyTo: 'support@snapdini.com' }); }
     catch (e) { await db.update(events).set({ checkinSentAt: null }).where(eq(events.id, ev.id)); console.error(`[lifecycle] checkin ${ev.id} failed: ${(e as Error).message}`); }
+  }
+
+  // PAYMENT REMINDERS — events booked on a paid plan whose checkout never completed. Guests are
+  // refused until it is paid, and before this nothing told the host. Same atomic-claim shape.
+  if (paymentRemindersEnabled()) {
+    const payCandidates = await db.select().from(events).where(and(
+      isNotNull(events.ownerUserId),
+      eq(events.paid, false),
+      isNull(events.refundedAt),
+      isNull(events.purgedAt),
+      isNull(events.paymentFinalReminderSentAt),
+      gte(events.expiresAt, now),
+    ));
+    for (const ev of payCandidates) {
+      const kind = paymentReminderDue(ev, amountDueCents(ev), now);
+      if (!kind) continue;
+      const info = await eventWithOwner(ev.id);
+      if (!info) {   // internal/admin/excluded owner → never chase
+        await db.update(events).set({ paymentReminderSentAt: now, paymentFinalReminderSentAt: now }).where(eq(events.id, ev.id));
+        continue;
+      }
+      const col = kind === 'final' ? events.paymentFinalReminderSentAt : events.paymentReminderSentAt;
+      const claimed = await db.update(events)
+        .set(kind === 'final' ? { paymentFinalReminderSentAt: now } : { paymentReminderSentAt: now })
+        .where(and(eq(events.id, ev.id), isNull(col))).returning({ id: events.id });
+      if (!claimed.length) continue;
+      const unclaim = kind === 'final' ? { paymentFinalReminderSentAt: null } : { paymentReminderSentAt: null };
+      try {
+        const mail = await buildPaymentReminder(ev.id, kind === 'final');
+        if (!mail) throw new Error('event vanished');
+        const r = await email.sendMail({ to: info.ownerEmail, subject: mail.subject, html: mail.html, text: mail.text, replyTo: 'support@snapdini.com', tag: 'payment-reminder' });
+        console.log(`[lifecycle] payment reminder (${kind}) ${r.suppressed ? 'suppressed' : 'sent'} for ${ev.joinCode}`);
+      } catch (e) {
+        await db.update(events).set(unclaim).where(eq(events.id, ev.id));
+        console.error(`[lifecycle] payment reminder ${ev.id} failed: ${(e as Error).message}`);
+      }
+    }
   }
 
   // SURVEY — 3 days after the event ended, not already sent.

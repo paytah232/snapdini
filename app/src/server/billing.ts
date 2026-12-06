@@ -385,3 +385,24 @@ export function publicBillingConfig() {
     retentionTiers: RETENTION_TIERS,
   };
 }
+
+/** What an existing event's own configuration costs today — the sum /api/billing/checkout charges.
+ *  One place, so the checkout, the host page's "amount due" and the payment reminder email can
+ *  never quote three different prices for the same event. */
+export function eventQuote(ev: {
+  guestCap: number; maxPhotos: number; aspectRatios: string | null; videoSeconds: number;
+  startsAt: number; expiresAt: number; retentionDays: number;
+}): Quote {
+  let aspectRatios: string[] = ['1:1'];
+  try { const p = JSON.parse(ev.aspectRatios || '["1:1"]'); if (Array.isArray(p)) aspectRatios = p.map(String); } catch { /* keep default */ }
+  const durationHours = Math.max(1, Math.round((ev.expiresAt - ev.startsAt) / 3_600_000));
+  return quote({ maxGuests: ev.guestCap, maxPhotos: ev.maxPhotos, aspectRatios, videoSeconds: ev.videoSeconds, durationHours, retentionDays: ev.retentionDays });
+}
+
+/** Cents an unpaid event still owes before guests can join, or 0. Paid, free-tier and self-hosted
+ *  (billing off) events owe nothing. A refunded event is not chased: the refund was deliberate. */
+export function amountDueCents(ev: Parameters<typeof eventQuote>[0] & { paid: boolean; refundedAt: number | null }): number {
+  if (!billingEnabled || ev.paid || ev.refundedAt) return 0;
+  const q = eventQuote(ev);
+  return q.requiresPayment ? q.amountCents : 0;
+}

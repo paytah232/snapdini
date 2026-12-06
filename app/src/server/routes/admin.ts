@@ -2,7 +2,7 @@ import { evidenceForEvent } from '../upload-evidence';
 import { Router, type Request, type Response } from 'express';
 import { requireAdmin } from '../auth';
 import { get, all, run } from '../db';
-import { billingEnabled, stripe, CURRENCY } from '../billing';
+import { billingEnabled, stripe, CURRENCY, amountDueCents } from '../billing';
 import { sweep } from '../cleanup';
 import { media } from '../media';
 import { DEMO_NAME } from '../lib';
@@ -232,6 +232,15 @@ router.get('/events', async (req: Request, res: Response) => {
     `SELECT count(*) FILTER (WHERE NOT ${demoExpr}) AS real,
             count(*) FILTER (WHERE ${demoExpr})     AS demo
        FROM events e`, [DEMO_NAME, DEMO_NAME]);
+  // What an unpaid event still owes, so the list can say "unpaid · A$90 due" rather than showing a
+  // blank where a booked-but-never-paid event's amount would be. Same quote the checkout charges.
+  for (const e of events as Array<Record<string, unknown>>) {
+    e.amount_due_cents = amountDueCents({
+      guestCap: Number(e.guest_cap), maxPhotos: Number(e.max_photos), aspectRatios: (e.aspect_ratios as string) ?? null,
+      videoSeconds: Number(e.video_seconds), startsAt: Number(e.starts_at), expiresAt: Number(e.expires_at),
+      retentionDays: Number(e.retention_days), paid: !!e.paid, refundedAt: e.refunded_at == null ? null : Number(e.refunded_at),
+    });
+  }
   res.json({ events, counts: { real: Number(tallies?.real || 0), demo: Number(tallies?.demo || 0) } });
 });
 
