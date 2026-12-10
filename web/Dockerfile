@@ -2,9 +2,9 @@
 # Pinned by digest, not by the floating `node:22-alpine` tag, so a rebuild of an old release
 # produces the same image it did the first time. This is the multi-arch index digest, so it
 # still resolves on every platform the tag covers (amd64/arm64/arm/s390x).
-#   tag: node:22-alpine  ·  Node 22.23.4 (Alpine)  ·  resolved 2026-10-24
+#   tag: node:22-alpine  ·  Node 22.24.0 (Alpine)  ·  resolved 2026-12-10
 # To move it on: docker pull node:22-alpine && docker inspect --format='{{index .RepoDigests 0}}' node:22-alpine
-FROM node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a AS build
+FROM node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS build
 WORKDIR /app
 # Built from the REPO ROOT — see shared/README.md.
 COPY web/package*.json ./
@@ -18,7 +18,7 @@ RUN npm run build && npm run build:guest \
     && npm prune --omit=dev
 
 # Same image as the build stage above; see the note there before changing either.
-FROM node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a
+FROM node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498
 WORKDIR /app
 ENV NODE_ENV=production PORT=3000
 COPY --from=build /app/build ./build
