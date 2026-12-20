@@ -32,7 +32,7 @@
   import { reportClientError } from '$lib/report';
   import { appendCaptureEvidence, remapCaptureEvidence, flushCaptureEvidence, type CaptureMetadata } from '$lib/captureEvidence';
   import { putCapture, delCapture, listCaptures, saveProgress, getProgress, acknowledgeCapture } from '$lib/captureStore';
-  import { LEGACY_CHUNK_SIZE, chunkSizeFor, concurrencyFor, nextUpload, nextWake, retryDelayMs, type ConnectionHint } from '$lib/uploadPlan';
+  import { LEGACY_CHUNK_SIZE, chunkSizeFor, concurrencyFor, nextUpload, nextWake, retryDelayMs, UPLOAD_SYNC_TAG, UPLOADED_MESSAGE, type ConnectionHint } from '$lib/uploadPlan';
   import Lightbox from '$lib/components/Lightbox.svelte';
   import PhotoCard from '$lib/components/PhotoCard.svelte';
   import DownloadIcon from '$lib/components/DownloadIcon.svelte';
@@ -1186,6 +1186,7 @@
   function onVisibility() {
     if (document.hidden) {
       if (recording) toggleRecord();   // saves the clip; iOS would otherwise corrupt it
+      requestBackgroundSync(true);     // leaving with shots still queued: let the worker finish them
       if (screen === 'camera') stopCamera();
       stopEndWatch();
     } else {
@@ -1222,6 +1223,7 @@
     // onDestroy also runs during SSR, where `document` is undefined — guard it.
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
     if (typeof navigator !== 'undefined') navigator.mediaDevices?.removeEventListener?.('devicechange', refreshCameras);
+    if (typeof navigator !== 'undefined') navigator.serviceWorker?.removeEventListener('message', onWorkerMessage);
     if (typeof window !== 'undefined') { window.removeEventListener('online', onOnline); if (wakeTimer) clearTimeout(wakeTimer); window.removeEventListener('pagehide', stopCamera); window.removeEventListener('pageshow', onPageShow); }
     if (retryTimer) clearInterval(retryTimer);
     stopEndWatch();   // a 1 Hz interval polling getEvent() outlives the component otherwise
@@ -1384,6 +1386,7 @@
     else await startCamera();
     if (typeof window !== 'undefined') {
       window.addEventListener('online', onOnline);
+      navigator.serviceWorker?.addEventListener('message', onWorkerMessage);
       retryTimer = setInterval(autoRetry, 15000);
       startEndWatch();
     }
@@ -3124,6 +3127,41 @@
     autoRetry();
   }
 
+  /* BACKGROUND SYNC (Android Chrome; uploadWorker.ts). While shots are waiting, ask the browser to
+     wake our service worker when the phone is next online — page open or not. The worker leaves the
+     work alone while this page is visible, so registering early costs nothing, and it is what saves
+     the shots of a guest who pockets the phone or closes the tab on the way out of a dead spot.
+     Feature-detected: iOS has no Background Sync, and there the emails (pending-uploads.ts) ask the
+     guest to reopen the link instead. getRegistration, not .ready: .ready never settles on a page
+     whose worker failed to register. */
+  let syncAskedAt = 0;
+  function requestBackgroundSync(now = false) {
+    if (typeof navigator === 'undefined' || !navigator.serviceWorker) return;
+    if (!now && Date.now() - syncAskedAt < 30_000) return;
+    const waiting = queue.some((q) => q.status !== 'done' && !q.blocked && !(q.sessionToken ?? sessionToken ?? '').startsWith('offline_'));
+    if (!waiting) return;
+    syncAskedAt = Date.now();
+    navigator.serviceWorker.getRegistration()
+      .then((r) => (r as (ServiceWorkerRegistration & { sync?: { register(tag: string): Promise<void> } }) | undefined)?.sync?.register(UPLOAD_SYNC_TAG))
+      .catch(() => { /* not supported, or the worker is not ours to wake: the page keeps uploading */ });
+  }
+
+  /** The worker sent some of our queue while this page was hidden. Settle those items here rather
+   *  than send them again (which the server would accept as a replay, at the cost of the bytes). */
+  function onWorkerMessage(e: MessageEvent) {
+    const d = e.data as { type?: string; ids?: unknown } | null;
+    if (d?.type !== UPLOADED_MESSAGE || !Array.isArray(d.ids)) return;
+    const ids = new Set(d.ids.filter((x): x is string => typeof x === 'string'));
+    let changed = false;
+    for (const it of queue) {
+      if (!ids.has(it.id) || it.status === 'done' || it.status === 'uploading') continue;
+      it.status = 'done'; it.progress = 100; it.error = undefined; it.nextAttemptAt = undefined;
+      persisting.delete(it.id);
+      changed = true;
+    }
+    if (changed) { queue = queue; nowTick = Date.now(); void refreshGalleryIfOpen(); }
+  }
+
   // Auto-retry failed items when the connection / server come back.
   function autoRetry() {
     void flushCaptureEvidence(); // Receipts must drain even after the photo queue is empty.
@@ -3422,6 +3460,7 @@
     }
     if (started) queue = queue;
     wakeQueueAt(nextWake(queue, now));
+    requestBackgroundSync();
   }
 
   async function uploadOne(item: QueueItem) {

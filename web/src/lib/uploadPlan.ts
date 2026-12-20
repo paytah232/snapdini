@@ -66,3 +66,9 @@ export function nextWake(queue: Plannable[], now: number): number | null {
   }
   return soonest;
 }
+
+/** Background Sync (uploadWorker.ts): the tag the camera registers while shots are waiting, and the
+ *  message the worker posts to open camera tabs, { type, ids }, after it has sent some. Here rather
+ *  than in uploadWorker.ts so the camera page does not import the worker. */
+export const UPLOAD_SYNC_TAG = 'snapdini-uploads';
+export const UPLOADED_MESSAGE = 'snapdini-uploaded';

@@ -1,5 +1,8 @@
-/** Build inserts the exact public asset allowlist; no API, settings, or media is cached here. */
-export function guestServiceWorker(version: string, assets: string[]): string {
+/** Build inserts the exact public asset allowlist; no API, settings, or media is cached here.
+ *  `background` is the bundled src/lib/uploadWorker.ts (an IIFE that installs the 'sync' handler),
+ *  so a closed camera's queue still goes up when the phone is next online. Uploads are never cached:
+ *  the handler only ever POSTs, and the fetch handler below ignores everything but GET. */
+export function guestServiceWorker(version: string, assets: string[], background = ''): string {
   return `
 const CACHE = ${JSON.stringify(`snapdini-guest-${version}`)};
 const ASSETS = ${JSON.stringify([...new Set(['/guest/index.html', ...assets])])};
@@ -23,5 +26,6 @@ self.addEventListener('fetch', event => {
     event.respondWith(caches.open(CACHE).then(async cache => (await cache.match(url.pathname)) || fetch(request)));
   }
 });
+${background}
 `;
 }
