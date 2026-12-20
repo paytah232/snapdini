@@ -68,10 +68,15 @@ test('fresh outage guest captures, reloads, reconciles once and drains durable q
     await expect.poll(async () => (await queued(page)).length).toBe(count);
   }
   await expect(shutter).toBeDisabled();
+  // A spent roll reopens on the guest's own photos, not the camera. Going back to the camera
+  // shows a locked shutter: neither the reload nor another press can reset the roll.
+  const spentRoll = page.getByText("That's your roll");
   await page.reload();
+  await expect(spentRoll).toBeVisible(); await expect(shutter).toHaveCount(0);
+  await page.getByRole('button', { name: '📷 Camera', exact: true }).click();
   await expect(shutter).toBeDisabled();
   await shutter.evaluate(button => (button as HTMLButtonElement).click());
-  expect((await queued(page)).length).toBe(12); // Reload and another press cannot reset the roll.
+  expect((await queued(page)).length).toBe(12);
   await page.unroute('**/api/**');
   // Admission succeeds while /me remains unavailable: the token handoff must survive reload.
   await page.route('**/api/participants/me', route => route.fulfill({ status: 503, contentType: 'application/json', body: '{}' }));
@@ -84,7 +89,7 @@ test('fresh outage guest captures, reloads, reconciles once and drains durable q
   const snapshot = await (await request.get(`/api/events/${code}`)).json();
   // A demo begins with its own seeded participant. Exactly one additional guest was admitted.
   expect(snapshot.participantCount).toBe(2); expect(snapshot.photoCount).toBe(12);
-  await page.reload(); await expect(shutter).toBeDisabled();
+  await page.reload(); await expect(spentRoll).toBeVisible(); await expect(shutter).toHaveCount(0);
   expect(await queued(page)).toEqual([]); expect(errors).toEqual([]);
 });
 
