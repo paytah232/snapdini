@@ -60,6 +60,10 @@ process.env.UPLOADS_DIR = TMP;
 process.env.VIDEO_HARD_MAX_SECONDS = '600';
 process.env.VIDEO_GRACE_SECONDS = '0';
 process.env.VIDEO_MAX_SECONDS = '0';
+// The largest clip this server accepts, which sizes how many pieces an upload may have. 400 MB is
+// small enough that the pre-2026-12 rule (one piece per 4 MB, so 116) would refuse the camera's
+// ~1 MB pieces, and that is the case the piece-limit tests below exist for.
+process.env.MAX_VIDEO_SIZE_MB = '400';
 
 after(() => { try { fs.rmSync(TMP, { recursive: true, force: true }); } catch { /* */ } });
 
@@ -644,6 +648,24 @@ describe('POST /chunk does not gate on the event window, and /complete is why it
     assert.deepEqual(part.body, { error: 'Invalid session' });
     assert.ok(!fs.existsSync(part.staged), 'the refused part was left in the incoming directory');
     assert.ok(!fs.existsSync(partsDir(uploadId)), 'a refused part still created its upload directory');
+  });
+});
+
+describe('how many pieces an upload may have', () => {
+  // The camera cuts media into ~1 MB pieces (512 KB on a slow connection; uploadPlan.ts), at most
+  // 2000 of them. The server must admit every piece of the largest clip it accepts cut that way.
+  test('the largest clip, in 512 KB pieces: its last piece is staged', async () => {
+    const uploadId = nextUploadId();
+    const total = 400 * 2;   // 400 MB in 512 KB pieces
+    const part = await postChunk({ sessionToken: SESSION, uploadId, index: String(total - 1), total: String(total) });
+    assert.equal(part.code, 200, JSON.stringify(part.body));
+    fs.rmSync(partsDir(uploadId), { recursive: true, force: true });
+  });
+  test('but an upload claiming far more pieces than that is refused, and its bytes dropped', async () => {
+    const uploadId = nextUploadId();
+    const part = await postChunk({ sessionToken: SESSION, uploadId, index: '0', total: String(400 * 2 + 17) });
+    assert.equal(part.code, 400);
+    assert.ok(!fs.existsSync(part.staged), 'the refused part was left in the incoming directory');
   });
 });
 

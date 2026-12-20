@@ -343,7 +343,7 @@ async function sweep(): Promise<void> {
 
   // PHOTOS STILL ON PHONES — guests whose shots never arrived, and the host after the event
   // (pending-uploads.ts). Catches its own errors per event, like the guest sweep.
-  await pendingUploadsSweep(now);
+  await pendingUploadsSweep(now, { ownerOf: eventWithOwner });
 }
 
 export function startLifecycle(): void {

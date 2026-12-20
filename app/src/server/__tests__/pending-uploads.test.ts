@@ -1,16 +1,12 @@
-// Photos still on guests' phones (pending-uploads.ts): what the two emails say, who may receive
-// them, and that each goes out once. The detection query itself was run against a real Postgres
-// with synthetic rows when written; the pins here keep its rules from drifting.
+// Photos still on guests' phones: what the two emails say, and the link they carry. Who is told,
+// when, and only once is behaviour of real SQL, so it is tested against a real Postgres in
+// db/pending-uploads.db.test.ts (npm run test:db).
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { cameraUrlFor, guestKey, hostKey, PENDING_MIN_AGE_MS, HOST_NOTICE_AFTER_END_MS } from '../pending-uploads';
+import { cameraUrlFor } from '../pending-uploads';
 import { photosWaitingEmail } from '../guest-emails';
 import { photosWaitingHostEmail } from '../inline-emails';
 
-const SRC = readFileSync(join(__dirname, '..', 'pending-uploads.ts'), 'utf8');
-const LIFECYCLE = readFileSync(join(__dirname, '..', 'lifecycle.ts'), 'utf8');
 const BASE = 'https://snapdini.com';
 const NOW = Date.UTC(2026, 11, 20, 2);
 
@@ -59,11 +55,6 @@ describe('the host email', () => {
     assert.match(m.text, /Snapdini will handle the rest/);
     assert.match(m.text, /https:\/\/snapdini\.com\/e\/gala/);
   });
-  test('shows names only — the view carries no email address to leak', () => {
-    const keys = Object.keys(hostView.guests[0]).sort();
-    assert.deepEqual(keys, ['name', 'waiting']);
-    assert.match(SRC, /guests: waiting\.map\(\(g\) => \(\{ name: g\.name, waiting: g\.waiting \}\)\)/);
-  });
   test('escapes a guest name in HTML', () => {
     const m = photosWaitingHostEmail({ ...hostView, guests: [{ name: '<img src=x>', waiting: 2 }] });
     assert.doesNotMatch(m.html, /<img src=x>/);
@@ -71,40 +62,5 @@ describe('the host email', () => {
   test('mentions guests already emailed only when there were some', () => {
     assert.doesNotMatch(photosWaitingHostEmail(hostView).text, /also emailed/);
     assert.match(photosWaitingHostEmail({ ...hostView, emailedGuests: 1 }).text, /also emailed/);
-  });
-});
-
-describe('who is told, and once', () => {
-  test('timing: a capture must be 2 hours old; the host hears 3 hours after the end', () => {
-    assert.equal(PENDING_MIN_AGE_MS, 2 * 3_600_000);
-    assert.equal(HOST_NOTICE_AFTER_END_MS, 3 * 3_600_000);
-  });
-  test('a guest is emailed only with an address AND having asked for their photos', () => {
-    assert.match(SRC, /if \(!g\.email \|\| !g\.wantsPhotos\) continue;/);
-  });
-  test('one-shot keys per guest and per event, claimed before sending, released on failure', () => {
-    assert.equal(guestKey('p1'), 'pending-uploads:guest:p1');
-    assert.equal(hostKey('e1'), 'pending-uploads:host:e1');
-    assert.match(SRC, /onConflictDoNothing\(\)/);
-    assert.match(SRC, /if \(outcome === 'failed'\) \{ await unclaim\(key\); continue; \}/);
-    assert.match(SRC, /catch \(e\) \{\s*await unclaim\(key\);/);
-  });
-  test('the host is skipped when an admin or on the analytics exclusion list', () => {
-    assert.match(SRC, /owner\.isAdmin \|\| excludeList\(\)\.includes/);
-  });
-  test('a single piece failing is not a refusal; a whole-upload 4xx (not 408/429) is', () => {
-    assert.match(SRC, /stage = 'upload_failed' AND chunk_index IS NULL/);
-    assert.match(SRC, /source = 'server' AND stage = 'upload_rejected'/);
-    assert.match(SRC, /http_status NOT IN \(408, 429\)/);
-    assert.doesNotMatch(SRC, /chunk_rejected/);
-  });
-  test('a photo row or a deletion tombstone always wins over the journal', () => {
-    assert.match(SRC, /canonicalCapturePhotoId\(r\.captureId, \{ eventId, id: r\.participantId \}\)/);
-    assert.match(SRC, /captureUploadTombstones/);
-  });
-  test('the 15-minute lifecycle sweep runs it, after the guest sweep', () => {
-    const g = LIFECYCLE.indexOf('await guestSweep(now);');
-    const p = LIFECYCLE.indexOf('await pendingUploadsSweep(now);');
-    assert.ok(g > 0 && p > g);
   });
 });

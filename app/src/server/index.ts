@@ -9,6 +9,8 @@ import fs from 'fs';
 import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
+import { guestUploadLimits } from './guest-upload-limit';
+import { cspReportLines } from './csp-report';
 import { requireTurnstile, turnstileSiteKey, turnstileEnabled } from './turnstile';
 import { v4 as uuidv4 } from 'uuid';
 import { and, eq, or } from 'drizzle-orm';
@@ -157,54 +159,14 @@ const GUEST_READ = [
   // single upload. Exactly the reveal-day outage this exemption list exists to prevent.
   /^\/photos\/[^/]+\/hearts$/,
 ];
-/* UPLOADS FROM A REAL GUEST ARE COUNTED PER GUEST, NOT PER VENUE.
- *
- *  The camera now sends media in ~1 MB pieces (it was 5 MB), because a weak phone signal drops a
- *  5 MB request part-way through and loses the lot: December 2026, a 150-guest event, three guests on
- *  mobile data left 11 photos on their phones after every attempt died at 10-49 seconds. Smaller
- *  pieces fix that and cost requests: a 6 MB photo is now seven POSTs instead of three. Through the
- *  per-IP backstop, a venue on one Wi-Fi address would then hit 600/min at roughly 85 photos a
- *  minute, which is a reveal-free but perfectly ordinary dance floor.
- *
- *  So an upload POST that carries the session token of a real participant skips the IP backstop and
- *  meets its own limit keyed by that participant. The token is checked against the database before
- *  it is believed (cached a minute so a 200-piece clip is not 200 lookups); anything else — no token,
- *  a made-up one — stays on the IP backstop exactly as before, so this opens nothing to an outsider. */
-const GUEST_UPLOAD_PATHS = new Set(['/photos', '/photos/chunk', '/photos/complete']);
-const GUEST_UPLOAD_LIMIT = 600;   // per guest per minute: ~600 MB/min of pieces, far above any phone
-const uploadGuestCache = new Map<string, { id: string | null; until: number }>();
-const uploadGuests = new WeakMap<Request, string>();
-async function uploadingGuest(req: Request): Promise<string | null> {
-  if (req.method !== 'POST' || !GUEST_UPLOAD_PATHS.has(req.path)) return null;
-  const token = req.get('x-session-token');
-  if (!token || token.length > 200) return null;
-  const now = Date.now();
-  const hit = uploadGuestCache.get(token);
-  if (hit && hit.until > now) return hit.id;
-  const [row] = await db.select({ id: participants.id }).from(participants)
-    .where(eq(participants.sessionToken, token)).limit(1);
-  // A miss is cached briefly too, so a client hammering with a bad token costs one lookup a burst.
-  if (uploadGuestCache.size > 5000) uploadGuestCache.clear();
-  uploadGuestCache.set(token, { id: row?.id ?? null, until: now + (row ? 60_000 : 10_000) });
-  return row?.id ?? null;
-}
-const identifyUploadingGuest = async (req: Request, _res: Response, next: NextFunction) => {
-  try { const id = await uploadingGuest(req); if (id) uploadGuests.set(req, id); }
-  catch { /* unknown guest: the IP backstop below applies, as it always did */ }
-  next();
-};
-const guestUploadLimiter = rateLimit({
-  windowMs: 60 * 1000, limit: GUEST_UPLOAD_LIMIT,
-  standardHeaders: 'draft-7', legacyHeaders: false,
-  message: { error: 'Too many requests — slow down.' },
-  skip: (req) => !uploadGuests.has(req),
-  keyGenerator: (req) => `guest:${uploadGuests.get(req)}`,
-});
+// Upload POSTs from a proven guest are counted per guest, not per venue IP (guest-upload-limit.ts).
+const guestUploads = guestUploadLimits(async (token) =>
+  (await db.select({ id: participants.id }).from(participants).where(eq(participants.sessionToken, token)).limit(1))[0]?.id ?? null);
 const apiBackstop = rateLimit({
   windowMs: 60 * 1000, limit: Number(process.env.API_RATE_LIMIT || 600),
   standardHeaders: 'draft-7', legacyHeaders: false,
   message: { error: 'Too many requests — slow down.' },
-  skip: (req) => (req.method === 'GET' && GUEST_READ.some((re) => re.test(req.path))) || uploadGuests.has(req),
+  skip: (req) => (req.method === 'GET' && GUEST_READ.some((re) => re.test(req.path))) || guestUploads.isGuestUpload(req),
 });
 // Tighter limit for endpoints that send email or create Stripe sessions (abuse-prone).
 const emailLimiter = rateLimit({
@@ -277,12 +239,6 @@ const cspReportLimiter = rateLimit({
   // spend a body on it.
   handler: (_req, res) => res.status(204).end(),
 });
-/** Origin only — drops path, query and any token living in either. */
-const originOf = (u: unknown): string => {
-  const raw = String(u ?? '').trim();
-  if (!raw || raw.startsWith('data:') || raw.startsWith('blob:')) return raw.slice(0, 16);
-  try { return new URL(raw).origin; } catch { return raw.slice(0, 40); }
-};
 app.post('/api/csp-report', cspReportLimiter,
   express.json({ type: ['application/csp-report', 'application/reports+json', 'application/json'], limit: '64kb' }),
   // A payload over the cap threw, reached the error handler and came back 413 — which a browser
@@ -296,38 +252,11 @@ app.post('/api/csp-report', cspReportLimiter,
     return next(err);
   },
   (req: Request, res: Response) => {
-    // Two shapes: the old `{"csp-report": {...}}` and the Reporting API's `[{ body: {...} }]`.
-    const body = req.body as Record<string, unknown> | Array<Record<string, unknown>>;
-    const reports = Array.isArray(body)
-      ? body.map((r) => (r?.body ?? r) as Record<string, unknown>)
-      : [((body?.['csp-report'] ?? body) as Record<string, unknown>)];
-    for (const r of reports.slice(0, 5)) {
-      if (!r) continue;
-      const directive = String(r.effectiveDirective ?? r['effective-directive'] ??
-                               r.violatedDirective ?? r['violated-directive'] ?? '?').slice(0, 40);
-      const blocked = originOf(r.blockedURL ?? r['blocked-uri']);
-      let docPath = '?';
-      try { docPath = new URL(String(r.documentURL ?? r['document-uri'] ?? '')).pathname.slice(0, 60); }
-      catch { /* leave it unknown rather than log a half-parsed URL */ }
-      // A report with none of the fields above used to log as "[csp] ? blocked= on=?" — 120 of 306
-      // lines over three days in December 2026, saying nothing about what they were. Say what SHAPE
-      // arrived instead: the report's own `type` and the NAMES of its keys, never their values (a
-      // value can be a URL carrying a join code). That is enough to teach this parser the shape.
-      if (directive === '?' && !blocked && docPath === '?') {
-        const outer = (Array.isArray(body) ? body[0] : body) as Record<string, unknown> | undefined;
-        const kind = String(outer?.type ?? '-').replace(/[^\w-]/g, '').slice(0, 30) || '-';
-        const keys = (o: unknown) => (o && typeof o === 'object' ? Object.keys(o) : [])
-          .map((k) => k.replace(/[^\w-]/g, '').slice(0, 24)).slice(0, 12).join(',') || '-';
-        const ct = String(req.get('content-type') ?? '-').split(';')[0].replace(/[^\w/+.-]/g, '').slice(0, 40);
-        console.log(`[csp] unreadable type=${kind} ct=${ct} keys=${keys(outer)} body=${keys(r)}`);
-        continue;
-      }
-      console.log(`[csp] ${directive} blocked=${blocked} on=${docPath}`);
-    }
+    for (const line of cspReportLines(req.body, req.get('content-type'))) console.log(line);   // csp-report.ts
     res.status(204).end();
   });
 
-app.use('/api', identifyUploadingGuest, apiBackstop, guestUploadLimiter);
+app.use('/api', guestUploads.identify, apiBackstop, guestUploads.perGuest);
 // Contact form: a real person files one enquiry, not five an hour. Only worth having now that
 // req.ip resolves to the actual visitor — before the Cloudflare/Traefik real-IP fix this bucketed
 // every submission on earth together and was therefore useless.

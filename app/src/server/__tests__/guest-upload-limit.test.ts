@@ -1,41 +1,79 @@
-// Uploads from a real guest are rate-limited per guest, not per venue IP.
+// Uploads from a real guest are rate-limited per guest, not per venue IP (guest-upload-limit.ts).
 //
-// The camera now sends ~1 MB pieces (it was 5 MB), so a photo is several requests. A venue on one
-// Wi-Fi address shares one IP, and through the 600/min backstop it would start refusing uploads at an
-// ordinary rate. These pin the wiring: the guest is proven from the database before the backstop is
-// skipped, and an unproven request stays on the backstop exactly as before.
+// Real requests through a real Express app and the real express-rate-limit, wired the way index.ts
+// wires them: identify → IP backstop (skipping proven guests) → per-guest limiter. Only the
+// database lookup is a stand-in, and limits are shrunk (backstop 3, per guest 5) so a test can
+// cross them. Every request comes from the same address, which is the venue-Wi-Fi case exactly.
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
+import express from 'express';
+import rateLimit from 'express-rate-limit';
+import type { AddressInfo } from 'node:net';
+import { guestUploadLimits } from '../guest-upload-limit';
 
-const SRC = fs.readFileSync(path.join(__dirname, '..', 'index.ts'), 'utf8');
-const PHOTOS = fs.readFileSync(path.join(__dirname, '..', 'routes', 'photos.ts'), 'utf8');
+const GUESTS: Record<string, string> = { 'token-ana': 'p-ana', 'token-ben': 'p-ben' };
+
+async function venue(fn: (post: (path: string, token?: string) => Promise<number>, lookups: string[]) => Promise<void>) {
+  const lookups: string[] = [];
+  const gate = guestUploadLimits(async (token) => {
+    lookups.push(token);
+    if (token === 'token-db-down') throw new Error('connection refused');
+    return GUESTS[token] ?? null;
+  }, 5);
+  const backstop = rateLimit({ windowMs: 60_000, limit: 3, standardHeaders: false, legacyHeaders: false,
+    skip: (req) => gate.isGuestUpload(req) });
+  const app = express();
+  app.use('/api', gate.identify, backstop, gate.perGuest);
+  app.post('/api/photos/chunk', (_req, res) => { res.json({ ok: true }); });
+  app.post('/api/photos', (_req, res) => { res.json({ ok: true }); });
+  app.post('/api/feedback', (_req, res) => { res.json({ ok: true }); });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise((r) => server.once('listening', r));
+  const { port } = server.address() as AddressInfo;
+  const post = async (path: string, token?: string) => (await fetch(`http://127.0.0.1:${port}/api${path}`, {
+    method: 'POST', headers: token ? { 'X-Session-Token': token } : {} })).status;
+  try { await fn(post, lookups); } finally { server.close(); }
+}
+
+const times = async (n: number, f: () => Promise<number>) => { const out: number[] = []; for (let i = 0; i < n; i++) out.push(await f()); return out; };
 
 describe('guest upload limit', () => {
-  test('only the three upload POSTs, only with a token that names a real participant', () => {
-    assert.match(SRC, /GUEST_UPLOAD_PATHS = new Set\(\['\/photos', '\/photos\/chunk', '\/photos\/complete'\]\)/);
-    const fn = SRC.slice(SRC.indexOf('async function uploadingGuest'), SRC.indexOf('const identifyUploadingGuest'));
-    assert.match(fn, /req\.method !== 'POST'/);
-    assert.match(fn, /eq\(participants\.sessionToken, token\)/);
+  test('a proven guest goes past the IP backstop, up to their own limit', () => {
+    return venue(async (post) => {
+      assert.deepEqual(await times(6, () => post('/photos/chunk', 'token-ana')), [200, 200, 200, 200, 200, 429]);
+    });
   });
 
-  test('the IP backstop is skipped only for a proven guest, who meets a per-guest limiter instead', () => {
-    assert.match(SRC, /\|\| uploadGuests\.has\(req\)/);
-    assert.match(SRC, /skip: \(req\) => !uploadGuests\.has\(req\)/);
-    assert.match(SRC, /keyGenerator: \(req\) => `guest:\$\{uploadGuests\.get\(req\)\}`/);
-    assert.match(SRC, /app\.use\('\/api', identifyUploadingGuest, apiBackstop, guestUploadLimiter\)/);
+  test('each guest at the venue has their own budget', () => {
+    return venue(async (post) => {
+      await times(5, () => post('/photos/chunk', 'token-ana'));
+      assert.deepEqual(await times(5, () => post('/photos', 'token-ben')), [200, 200, 200, 200, 200]);
+    });
   });
 
-  test('a failed lookup falls back to the backstop rather than failing the request', () => {
-    const mw = SRC.slice(SRC.indexOf('const identifyUploadingGuest'), SRC.indexOf('const guestUploadLimiter'));
-    assert.match(mw, /catch \{/);
-    assert.match(mw, /next\(\);/);
+  test('a made-up token, or none, stays on the IP backstop', () => {
+    return venue(async (post) => {
+      assert.deepEqual(await times(2, () => post('/photos/chunk', 'token-nobody')), [200, 200]);
+      assert.deepEqual(await times(2, () => post('/photos/chunk')), [200, 429]);
+    });
   });
-});
 
-describe('piece limit', () => {
-  test('admits 1 MB and 512 KB pieces, capped at the client maximum', () => {
-    assert.match(PHOTOS, /const MAX_CHUNKS = Math\.min\(2000, Math\.ceil\(Math\.max\(MAX_VIDEO_MB, MAX_PHOTO_MB\) \* 2\)\) \+ 16;/);
+  test('a real token on a path that is not an upload is counted by IP as before', () => {
+    return venue(async (post) => {
+      assert.deepEqual(await times(4, () => post('/feedback', 'token-ana')), [200, 200, 200, 429]);
+    });
+  });
+
+  test('a failed lookup serves the request on the backstop instead of failing it', () => {
+    return venue(async (post) => {
+      assert.deepEqual(await times(4, () => post('/photos/chunk', 'token-db-down')), [200, 200, 200, 429]);
+    });
+  });
+
+  test('a guest is looked up once, not once per piece', () => {
+    return venue(async (post, lookups) => {
+      await times(5, () => post('/photos/chunk', 'token-ana'));
+      assert.deepEqual(lookups, ['token-ana']);
+    });
   });
 });

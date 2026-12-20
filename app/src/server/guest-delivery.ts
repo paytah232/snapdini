@@ -58,7 +58,7 @@ const GUEST_TICK_MS = 15 * 60 * 1000;
  *  that gets slower for the rest of time. */
 const GUEST_END_LOOKBACK_MS = 7 * DAY;
 
-const BASE = () => (process.env.BASE_URL || 'https://snapdini.com').replace(/\/$/, '');
+export const BASE = () => (process.env.BASE_URL || 'https://snapdini.com').replace(/\/$/, '');
 
 // ── The host's choices, parsed ───────────────────────────────────────────────
 
@@ -202,7 +202,7 @@ export function dedupeRecipients(
 
 /** First name only, and never derived from the address — "Hi gillian.kieran40" is a leak wearing a
  *  greeting. Same rule as lifecycle.ts. */
-const firstName = (name: string): string => (name || '').trim().split(/\s+/)[0] || '';
+export const firstName = (name: string): string => (name || '').trim().split(/\s+/)[0] || '';
 
 /**
  * The guests at one event who asked for the photos and left us somewhere to send them.

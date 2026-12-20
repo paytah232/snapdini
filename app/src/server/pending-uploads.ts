@@ -19,13 +19,13 @@
 // The one-shot guards live in app_state (key → outcome), so this needs no migration.
 import { and, eq, gte, inArray, isNotNull, isNull, lte, ne } from 'drizzle-orm';
 import { all, db } from './db';
-import { appState, captureUploadTombstones, events, participants, photos, users } from './schema';
+import { appState, captureUploadTombstones, events, participants, photos } from './schema';
 import * as email from './email';
 import { canonicalCapturePhotoId } from './capture-photo-id';
 import { DEMO_NAME } from './lib';
-import { photosWaitingEmail } from './guest-emails';
+import { photosWaitingEmail, type GuestMessage } from './guest-emails';
 import { photosWaitingHostEmail } from './inline-emails';
-import { sendToGuest } from './guest-delivery';
+import { BASE, firstName, sendToGuest } from './guest-delivery';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -35,10 +35,6 @@ export const PENDING_MIN_AGE_MS = 2 * HOUR;
 export const HOST_NOTICE_AFTER_END_MS = 3 * HOUR;
 /** Events that ended longer ago than this are not swept. capture_evidence is kept 30 days. */
 const LOOKBACK_MS = 21 * DAY;
-
-const BASE = () => (process.env.BASE_URL || 'https://snapdini.com').replace(/\/$/, '');
-const excludeList = () => (process.env.ANALYTICS_EXCLUDE_EMAILS || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
-const firstName = (name?: string | null) => (name || '').trim().split(/\s+/)[0] || '';
 
 export const guestKey = (participantId: string) => `pending-uploads:guest:${participantId}`;
 export const hostKey = (eventId: string) => `pending-uploads:host:${eventId}`;
@@ -122,53 +118,58 @@ async function unclaim(key: string) {
 type SweepEvent = Pick<typeof events.$inferSelect,
   'id' | 'name' | 'joinCode' | 'slug' | 'expiresAt' | 'purgeAt' | 'timezone' | 'ownerUserId'>;
 
-/** One event: tell its waiting guests, and its host when the time comes. Returns what it did, for
- *  the review script and the tests. */
-export async function notifyEvent(ev: SweepEvent, now = Date.now(), opts: { dryRun?: boolean } = {}) {
+/** What notifyEvent needs from the rest of the server. `ownerOf` is lifecycle.ts eventWithOwner —
+ *  the one definition of "a real customer we may email" (not an admin, not on the exclusion list) —
+ *  passed in rather than imported, because lifecycle.ts imports this file. The senders default to
+ *  the real ones; tests pass recorders. */
+export interface NotifyDeps {
+  ownerOf: (eventId: string) => Promise<{ ownerName: string; ownerEmail: string } | null>;
+  sendGuest?: (m: GuestMessage & { to: string }, eventId: string) => Promise<'sent' | 'suppressed' | 'failed'>;
+  sendHost?: (m: GuestMessage & { to: string }) => Promise<{ suppressed?: boolean }>;
+}
+const realSendGuest: NonNullable<NotifyDeps['sendGuest']> = (m, eventId) => sendToGuest(m, eventId, 'photos-waiting');
+const realSendHost: NonNullable<NotifyDeps['sendHost']> = (m) =>
+  email.sendMail({ ...m, replyTo: 'support@snapdini.com', tag: 'photos-waiting' });
+
+/** One event: tell its waiting guests, and its host when the time comes. */
+export async function notifyEvent(ev: SweepEvent, now: number, deps: NotifyDeps) {
+  const { sendGuest = realSendGuest, sendHost = realSendHost } = deps;
   const result = { guests: 0, guestEmails: 0, host: false };
   const waiting = await pendingForEvent(ev.id, now);
   if (!waiting.length) return result;
   result.guests = waiting.length;
-
-  const [owner] = ev.ownerUserId ? await db.select({ email: users.email, name: users.displayName, isAdmin: users.isAdmin })
-    .from(users).where(eq(users.id, ev.ownerUserId)) : [];
-  const hostName = firstName(owner?.name);
+  const owner = await deps.ownerOf(ev.id);
   const cameraUrl = cameraUrlFor(ev);
 
-  // ── Guests ──
+  // ── Guests: only with an address AND having asked for their photos ──
   for (const g of waiting) {
     if (!g.email || !g.wantsPhotos) continue;
-    if (opts.dryRun) { result.guestEmails++; continue; }
     const key = guestKey(g.participantId);
     if (!(await claim(key, now))) continue;
-    const m = photosWaitingEmail({ guestName: firstName(g.name), eventName: ev.name, hostName, galleryUrl: cameraUrl,
-      timezone: ev.timezone, waiting: g.waiting, cameraUrl });
-    const outcome = await sendToGuest({ to: g.email, subject: m.subject, html: m.html, text: m.text }, ev.id, 'photos-waiting');
+    const m = photosWaitingEmail({ guestName: firstName(g.name), eventName: ev.name, hostName: owner?.ownerName ?? '',
+      galleryUrl: cameraUrl, timezone: ev.timezone, waiting: g.waiting, cameraUrl });
+    const outcome = await sendGuest({ ...m, to: g.email }, ev.id);
     if (outcome === 'failed') { await unclaim(key); continue; }
     await settle(key, outcome, now);
     if (outcome === 'sent') result.guestEmails++;
   }
 
-  // ── Host ──
-  if (ev.expiresAt > now - HOST_NOTICE_AFTER_END_MS) return result;
-  if (!owner?.email || owner.isAdmin || excludeList().includes(owner.email.toLowerCase())) return result;
-  // Guests we have told, ever (this sweep or an earlier one), so the host is not asked to chase
-  // someone without being told we already wrote to them.
-  const told = waiting.length ? await db.select({ key: appState.key }).from(appState)
-    .where(and(inArray(appState.key, waiting.map((g) => guestKey(g.participantId))), eq(appState.value, 'sent'))) : [];
-  const emailedGuests = opts.dryRun ? result.guestEmails : told.length;
-  const m = photosWaitingHostEmail({
-    ownerName: hostName, eventName: ev.name,
-    guests: waiting.map((g) => ({ name: g.name, waiting: g.waiting })),
-    cameraUrl, emailedGuests, acceptUntil: ev.purgeAt ?? null, timezone: ev.timezone,
-    manageUrl: `${BASE()}/admin/${ev.joinCode}`,
-  });
-  if (opts.dryRun) { result.host = true; return result; }
+  // ── Host: once, a while after the end, and only a real customer ──
+  if (ev.expiresAt > now - HOST_NOTICE_AFTER_END_MS || !owner) return result;
   const key = hostKey(ev.id);
   if (!(await claim(key, now))) return result;
+  // Guests we have told, ever (this sweep or an earlier one), so the host is not asked to chase
+  // someone without being told we already wrote to them.
+  const told = await db.select({ key: appState.key }).from(appState)
+    .where(and(inArray(appState.key, waiting.map((g) => guestKey(g.participantId))), eq(appState.value, 'sent')));
+  const m = photosWaitingHostEmail({
+    ownerName: owner.ownerName, eventName: ev.name,
+    guests: waiting.map((g) => ({ name: g.name, waiting: g.waiting })),
+    cameraUrl, emailedGuests: told.length, acceptUntil: ev.purgeAt ?? null, timezone: ev.timezone,
+    manageUrl: `${BASE()}/admin/${ev.joinCode}`,
+  });
   try {
-    const r = await email.sendMail({ to: owner.email, subject: m.subject, html: m.html, text: m.text,
-      replyTo: 'support@snapdini.com', tag: 'photos-waiting' });
+    const r = await sendHost({ ...m, to: owner.ownerEmail });
     await settle(key, r.suppressed ? 'suppressed' : 'sent', now);
     result.host = !r.suppressed;
   } catch (e) {
@@ -189,14 +190,14 @@ export async function candidateEvents(now = Date.now()): Promise<SweepEvent[]> {
 }
 
 /** Called from the 15-minute lifecycle sweep. One event's failure never stops the rest. */
-export async function pendingUploadsSweep(now = Date.now()): Promise<void> {
+export async function pendingUploadsSweep(now: number, deps: NotifyDeps): Promise<void> {
   if (!email.enabled) return;
   let evs: SweepEvent[];
   try { evs = await candidateEvents(now); }
   catch (e) { console.error('[pending-uploads] candidate read failed:', (e as Error).message); return; }
   for (const ev of evs) {
     try {
-      const r = await notifyEvent(ev, now);
+      const r = await notifyEvent(ev, now, deps);
       if (r.guestEmails || r.host) console.log(`[pending-uploads] ${ev.joinCode}: ${r.guests} guest(s) waiting, ${r.guestEmails} guest email(s), host ${r.host ? 'told' : 'not yet'}`);
     } catch (e) {
       console.error(`[pending-uploads] ${ev.id} failed: ${(e as Error).message}`);
