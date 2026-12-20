@@ -32,6 +32,7 @@
   import { reportClientError } from '$lib/report';
   import { appendCaptureEvidence, remapCaptureEvidence, flushCaptureEvidence, type CaptureMetadata } from '$lib/captureEvidence';
   import { putCapture, delCapture, listCaptures, saveProgress, getProgress, acknowledgeCapture } from '$lib/captureStore';
+  import { LEGACY_CHUNK_SIZE, chunkSizeFor, concurrencyFor, nextUpload, nextWake, retryDelayMs, type ConnectionHint } from '$lib/uploadPlan';
   import Lightbox from '$lib/components/Lightbox.svelte';
   import PhotoCard from '$lib/components/PhotoCard.svelte';
   import DownloadIcon from '$lib/components/DownloadIcon.svelte';
@@ -424,7 +425,7 @@
   let aspect = '1:1';
 
   // upload queue
-  interface QueueItem { id: string; blob: Blob; mediaType: 'photo' | 'video'; source: 'capture' | 'upload'; ext: string; status: 'pending' | 'uploading' | 'done' | 'error'; error?: string; progress?: number; size: number; durationSecs?: number; w?: number; h?: number; retries?: number; uploadId?: string; challengeId?: string; doneChunks?: number[]; captureOrientation?: 'portrait' | 'landscape'; captureShape?: string; captureRotation?: number; captureTurn?: number; capturedAt?: number; sessionToken?: string; blocked?: boolean; volatile?: boolean; }
+  interface QueueItem { id: string; blob: Blob; mediaType: 'photo' | 'video'; source: 'capture' | 'upload'; ext: string; status: 'pending' | 'uploading' | 'done' | 'error'; error?: string; progress?: number; size: number; durationSecs?: number; w?: number; h?: number; retries?: number; uploadId?: string; challengeId?: string; doneChunks?: number[]; chunkSize?: number; nextAttemptAt?: number; captureOrientation?: 'portrait' | 'landscape'; captureShape?: string; captureRotation?: number; captureTurn?: number; capturedAt?: number; sessionToken?: string; blocked?: boolean; volatile?: boolean; }
   const MAX_UPLOAD_RETRIES = 5;   // auto-retry a failing upload this many times (with backoff) before asking the user
   // ── Photo missions ─────────────────────────────────────────────────────────
   //
@@ -542,7 +543,15 @@
     : pendingCount && (uploadWaiting || (recoveryEnabled && $recoveryState)) ? 'queue'
     : recoveryEnabled && $recoveryState ? 'outage' : '';
   $: if (!recoveryNotice) dismissedRecoveryNotice = '';
-  let uploading = false;
+  // How many captures are uploading right now. It was a single `uploading` flag, so the queue sent one
+  // capture at a time and a capture that kept failing held every later shot behind it (December 2026:
+  // one guest's six later photos never started). See uploadPlan.ts.
+  let activeUploads = 0;
+  // A read-only replica answers every upload with 503 until the other site recovers. One pause for the
+  // whole queue, rather than each capture discovering it for itself.
+  let pausedUntil = 0;
+  let wakeTimer: ReturnType<typeof setTimeout> | null = null;
+  let wakeAt = 0;
   let capturing = false;          // one capture at a time (guards rapid double-taps)
   const iosDevice = isIOS();      // decided once: the control it hides must not flicker
   // Which app's embedded browser this is, if any. Decided once — the UA does not change.
@@ -1213,7 +1222,7 @@
     // onDestroy also runs during SSR, where `document` is undefined — guard it.
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
     if (typeof navigator !== 'undefined') navigator.mediaDevices?.removeEventListener?.('devicechange', refreshCameras);
-    if (typeof window !== 'undefined') { window.removeEventListener('online', autoRetry); window.removeEventListener('pagehide', stopCamera); window.removeEventListener('pageshow', onPageShow); }
+    if (typeof window !== 'undefined') { window.removeEventListener('online', onOnline); if (wakeTimer) clearTimeout(wakeTimer); window.removeEventListener('pagehide', stopCamera); window.removeEventListener('pageshow', onPageShow); }
     if (retryTimer) clearInterval(retryTimer);
     stopEndWatch();   // a 1 Hz interval polling getEvent() outlives the component otherwise
     nativeWake?.();   // a pending 'they came back' listener outlives the component otherwise
@@ -1374,7 +1383,7 @@
     if (rollCheck && rollIsDone()) await openGallery();
     else await startCamera();
     if (typeof window !== 'undefined') {
-      window.addEventListener('online', autoRetry);
+      window.addEventListener('online', onOnline);
       retryTimer = setInterval(autoRetry, 15000);
       startEndWatch();
     }
@@ -3093,7 +3102,7 @@
         // fallback for rows stored before capturedAt existed: it is written at the same instant, so
         // it is the same number, and an older row is better served by it than by nothing.
         return { id: s.id, sessionToken: s.sessionToken, challengeId: s.challengeId, blob: s.blob, mediaType: s.mediaType, source: s.source ?? 'capture', ext: s.ext, status: 'pending' as const, size: s.blob?.size ?? 0,
-          uploadId: p?.uploadId, doneChunks: p?.doneChunks,
+          uploadId: p?.uploadId, doneChunks: p?.doneChunks, chunkSize: p?.chunkSize,
           capturedAt: s.capturedAt ?? s.createdAt, captureTurn: s.captureTurn,
           captureRotation: s.captureRotation, captureOrientation: s.captureOrientation,
           captureShape: s.captureShape };
@@ -3107,6 +3116,12 @@
       storageFailure = true; serverRemaining = 0;
       showToast('This device could not read your saved captures. Keep this page open and try again shortly.', true);
     }
+  }
+
+  // The connection just came back: whatever was waiting out a retry delay may go now.
+  function onOnline() {
+    for (const it of queue) it.nextAttemptAt = undefined;
+    autoRetry();
   }
 
   // Auto-retry failed items when the connection / server come back.
@@ -3125,7 +3140,12 @@
   // Cloudflare's ~100MB body cap, and — with the resume state persisted per part — a suspended or
   // reloaded tab continues from the last landed part instead of restarting. Photos (< one chunk)
   // still upload in a single request.
-  const CHUNK_SIZE = 5 * 1024 * 1024;
+  // Pieces are ~1 MB now (512 KB on a slow connection), not 5 MB: see uploadPlan.ts for why.
+  const connectionHint = (): ConnectionHint | null =>
+    (typeof navigator !== 'undefined' && (navigator as Navigator & { connection?: ConnectionHint }).connection) || null;
+  /** The piece size for this capture: its own recorded size if it has begun, else a fresh one. */
+  const chunkSizeOf = (item: QueueItem) =>
+    item.chunkSize ?? (item.uploadId ? LEGACY_CHUNK_SIZE : chunkSizeFor(item.blob.size, connectionHint()));
   const CHUNK_RETRIES = 4;   // per-part retries (with backoff) before the item's overall retry kicks in
   const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -3204,6 +3224,8 @@
   // retry individually with backoff before failing the item.
   async function uploadChunked(item: QueueItem): Promise<{ photosRemaining: number; photoId?: string }> {
     const blob = item.blob;
+    const CHUNK_SIZE = chunkSizeOf(item);
+    item.chunkSize = CHUNK_SIZE;
     const total = Math.ceil(blob.size / CHUNK_SIZE);
     // Reuse a persisted upload id when resuming; otherwise mint a fresh one and record it.
     let uploadId = item.uploadId;
@@ -3214,7 +3236,7 @@
       item.doneChunks = [];
     }
     const done = new Set<number>(item.doneChunks || []);
-    const persist = () => { item.doneChunks = [...done]; saveProgress({ id: item.id, uploadId: uploadId!, doneChunks: item.doneChunks }).catch(() => {}); };
+    const persist = () => { item.doneChunks = [...done]; saveProgress({ id: item.id, uploadId: uploadId!, doneChunks: item.doneChunks, chunkSize: CHUNK_SIZE }).catch(() => {}); };
     const setProgress = (frac: number) => { item.progress = Math.min(99, Math.round(((done.size + frac) / total) * 100)); queue = queue; };
     setProgress(0);
     const sendChunk = (index: number) => new Promise<void>((resolve, reject) => {
@@ -3241,7 +3263,10 @@
     });
     const sendWithRetry = async (index: number) => {
       for (let attempt = 0; ; attempt++) {
-        await appendCaptureEvidence(captureMetadata(item), 'upload_started', {
+        // The first piece and every retry, not every piece: with 1 MB pieces a clip is hundreds of
+        // them, and the guest's evidence journal is capped (5000 rows). The server records each
+        // piece it accepts on its own side, so nothing is lost by not saying "started" each time.
+        if (index === 0 || attempt > 0) await appendCaptureEvidence(captureMetadata(item), 'upload_started', {
           uploadId, chunkIndex: index, chunkTotal: total, bytes: Math.min(CHUNK_SIZE, blob.size - index * CHUNK_SIZE) });
         try { await sendChunk(index); return; }
         catch (e) {
@@ -3361,16 +3386,45 @@
   }
 
 
-  async function processQueue() {
-    if (uploading) return;
+  /** Wake the queue at `at` (a retry delay ending, or the read-only pause lifting). One timer, kept
+   *  at the soonest moment anything becomes sendable. */
+  function wakeQueueAt(at: number | null) {
+    if (at === null) return;
+    if (wakeTimer && wakeAt <= at) return;
+    if (wakeTimer) clearTimeout(wakeTimer);
+    wakeAt = at;
+    wakeTimer = setTimeout(() => { wakeTimer = null; wakeAt = 0; processQueue(); }, Math.max(0, at - Date.now()) + 50);
+  }
+
+  /** Start as many uploads as the connection allows (uploadPlan.concurrencyFor). Safe to call at any
+   *  time and as often as anyone likes: it only ever tops the number in flight up to the limit. */
+  function processQueue() {
     // uploads pause while recording. A chunked multi-megabyte upload competes with the hardware
     // encoder for CPU, memory bandwidth and the network radio, which is why the same phone can
     // record 4K perfectly one moment and stutter badly the next — it depends entirely on whether
     // a previous capture happened to still be going up. Recording wins; the queue resumes after.
+    // (Uploads already in flight finish; only new ones wait.)
     if (recording) return;
-    const item = queue.find((q) => q.status === 'pending');
-    if (!item) return;
-    uploading = true; item.status = 'uploading'; item.progress = 0; queue = queue;
+    const now = Date.now();
+    if (now < pausedUntil) { wakeQueueAt(pausedUntil); return; }
+    // An offline guest's first upload ADMITS them (admitProvisional below) and rewrites every queued
+    // capture's token. That must happen exactly once, so while any capture still carries an offline
+    // token, one upload at a time.
+    const provisional = recoveryEnabled && queue.some((q) => (q.sessionToken ?? sessionToken)?.startsWith('offline_'));
+    const limit = provisional ? 1 : concurrencyFor(connectionHint());
+    let started = false;
+    while (activeUploads < limit) {
+      const item = nextUpload(queue, now);
+      if (!item) break;
+      activeUploads++; started = true;
+      item.status = 'uploading'; item.progress = 0;
+      void uploadOne(item).finally(() => { activeUploads--; processQueue(); });
+    }
+    if (started) queue = queue;
+    wakeQueueAt(nextWake(queue, now));
+  }
+
+  async function uploadOne(item: QueueItem) {
     try {
       await persisting.get(item.id); // Never delete a receipt before its IndexedDB write settles.
       if (recoveryEnabled && ev && (item.sessionToken ?? sessionToken)?.startsWith('offline_')) {
@@ -3398,7 +3452,9 @@
         recoveryState.set(false);
       }
       await appendCaptureEvidence(captureMetadata(item), 'upload_started', { uploadId: item.uploadId });
-      const data = (item.blob.size > CHUNK_SIZE || item.uploadId) ? await uploadChunked(item) : await uploadSingle(item);
+      // Anything bigger than one piece goes up in pieces — which now includes nearly every photo, so a
+      // dropped connection costs one small piece and the upload resumes from the next.
+      const data = (item.blob.size > chunkSizeOf(item) || item.uploadId) ? await uploadChunked(item) : await uploadSingle(item);
       // Journal the received server receipt durably before removing the local original.
       await acknowledgeCapture(captureMetadata(item), data.photoId);
       void flushCaptureEvidence();
@@ -3434,11 +3490,9 @@
         serverRemaining = 0;
         item.status = 'error'; item.error = 'Roll full — saved here; save a copy or ask the host'; item.blocked = true; queue = queue;
         untickMission(item.challengeId);                 // …so its tick would be a lie
-        uploading = false;
         showToast(canBuyShots || canAskHost
           ? "That's your roll — ask the host or top up below"
           : "That's your roll — no shots left");
-        processQueue();
         return;
       }
       /* PAUSED, not failed — the server is serving from a read-only replica while the other site
@@ -3454,13 +3508,13 @@
         uploadWaiting = true;
         if (recoveryEnabled) recoveryState.set(true);
         item.status = 'pending'; item.error = undefined;
-        queue = queue; uploading = false;
-        setTimeout(() => processQueue(), 20_000);
+        pausedUntil = Math.max(pausedUntil, Date.now() + 20_000);
+        queue = queue;
         return;
       }
       if (e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429) {
         item.status = 'error'; item.error = `${errMsg} — kept here; save a copy or contact the host`;
-        item.blocked = true; queue = queue; uploading = false; processQueue(); return;
+        item.blocked = true; queue = queue; return;
       }
       uploadWaiting = true;
       item.retries = (item.retries || 0) + 1;
@@ -3481,10 +3535,10 @@
         { error: e, outcome: item.retries <= MAX_UPLOAD_RETRIES ? 'retrying' : 'gave-up' as const });
       if (item.retries <= MAX_UPLOAD_RETRIES) {
         // Auto-retry with a short backoff — the guest doesn't need to reopen the queue.
+        // It steps aside for its delay; the queue sends the next capture meanwhile.
         item.status = 'pending'; item.error = undefined;
-        queue = queue; uploading = false;
-        const secs = Math.min(15, Math.ceil(1.5 * item.retries));
-        setTimeout(() => processQueue(), secs * 1000);
+        item.nextAttemptAt = Date.now() + retryDelayMs(item.retries);
+        queue = queue;
         return;
       }
       // Gave up after several tries — keep the photo and let them retry manually from the queue.
@@ -3498,14 +3552,14 @@
       // over it — and it would have been wrong if it had landed: moving this item to 'error' already
       // drops it out of pendingUploads, so the shot comes back on its own and the bump double-counted.
     }
-    queue = queue; uploading = false;
-    processQueue();
+    queue = queue;
   }
 
   // Re-queue a failed upload (manual retry from the queue drawer).
   function retryItem(item: QueueItem) {
     if (item.status !== 'error') return;
     item.status = 'pending'; item.error = undefined; item.retries = 0; item.blocked = false;   // fresh round of auto-retries
+    item.nextAttemptAt = undefined;
     queue = queue;
     processQueue();
   }

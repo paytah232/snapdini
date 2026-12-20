@@ -49,6 +49,10 @@ export interface UploadProgress {
   id: string;        // capture id
   uploadId: string;  // server reassembly id (stable across reloads)
   doneChunks: number[];
+  // The piece size this upload was cut at. Absent on uploads begun before 2026-12, which all used
+  // 5 MB pieces (uploadPlan LEGACY_CHUNK_SIZE); a resumed upload must keep its own size, because
+  // the server reassembles pieces by index.
+  chunkSize?: number;
 }
 
 function open(): Promise<IDBDatabase> {
