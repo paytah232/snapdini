@@ -3169,6 +3169,7 @@
     if (changed) queue = queue;
     // Paused outage uploads are already pending. An online/foreground retry must resume them
     // immediately too, rather than waiting for their old outage timer to expire.
+    pausedUntil = 0;
     if (queue.some(item => item.status === 'pending')) processQueue();
   }
 
