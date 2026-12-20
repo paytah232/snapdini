@@ -27,6 +27,7 @@
 //   4. None of the above had a route-level test, which is why all of it survived review.
 import { test, describe, beforeEach, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { completeRequest, photoForm, type UploadSubject } from '../../../../web/src/lib/uploadRequest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -458,33 +459,16 @@ describe('a clip whose derived copies are still being built refuses to be rename
 
 // ── DEFECT 1, WHERE IT ACTUALLY LIVED: THE UPLOAD INSERT ─────────────────────
 
-// Walk up to the app dir, then hop to its sibling web/ — the same approach as
-// turnstile-wiring.test.ts, which cannot use import.meta.dirname under this tsconfig either.
-function findApp(): string {
-  let d = process.cwd();
-  for (let i = 0; i < 6; i++) {
-    if (fs.existsSync(path.join(d, 'src', 'server', 'index.ts'))) return d;
-    const up = path.dirname(d);
-    if (up === d) break;
-    d = up;
-  }
-  const app = path.join(process.cwd(), 'app');
-  if (fs.existsSync(path.join(app, 'src', 'server', 'index.ts'))) return app;
-  throw new Error('could not locate the app directory from ' + process.cwd());
-}
-const CAMERA = fs.readFileSync(
-  path.join(path.dirname(findApp()), 'web', 'src', 'lib', 'components', 'Camera.svelte'), 'utf8');
-
 /** Every field name the camera puts on an upload — the multipart form of the single-shot path and
- *  the JSON body of /complete, read off the client rather than remembered. */
+ *  the JSON body of /complete — taken from the camera's own request builders (web uploadRequest.ts,
+ *  which the camera and its Background Sync worker both send through), called with every optional
+ *  field set. Built, not remembered and not read out of source text. */
 function cameraFields(): { single: string[]; complete: string[] } {
-  const oneShot = CAMERA.slice(CAMERA.indexOf('function uploadSingle'), CAMERA.indexOf('function uploadChunked'));
-  assert.ok(oneShot.length > 200, 'uploadSingle has moved or been renamed in Camera.svelte');
-  const single = [...oneShot.matchAll(/form\.append\('([A-Za-z]+)'/g)].map((m) => m[1]);
-
-  const body = /fetch\('\/api\/photos\/complete'[\s\S]{0,400}?body: JSON\.stringify\(\{([^}]*)\}\)/.exec(CAMERA);
-  assert.ok(body, 'the /complete call has moved or been reshaped in Camera.svelte');
-  const complete = body[1].split(',').map((part) => part.split(':')[0].trim()).filter(Boolean);
+  const all: UploadSubject = { id: 'capture-0001', sessionToken: 'tok', ext: 'jpg', mediaType: 'photo', source: 'upload',
+    challengeId: 'c', captureOrientation: 'landscape', captureShape: '1:1', captureRotation: 90, captureTurn: 0,
+    capturedAt: 1, durationSecs: 0 };
+  const single = [...new Set(photoForm(all, new Blob(['x'])).keys())].filter((k) => k !== 'photo');
+  const complete = Object.keys(JSON.parse(completeRequest(all, 'upload-0001', 1).body));
   return { single, complete };
 }
 

@@ -76,6 +76,16 @@ export async function persistCaptureEvidence(c: CaptureMetadata, stage: CaptureE
     await done;
   } finally { db.close(); }
 }
+/** An upload failure as journal fields: the HTTP status when there was one, else a coarse cause.
+ *  Reads `status` off any error that carries one (the page's ApiError, the worker's UploadError). */
+export function failureEvidence(error: unknown): CaptureEvidenceFields {
+  const raw = (error as { status?: unknown } | null)?.status;
+  const status = typeof raw === 'number' ? raw : 0;
+  return { httpStatus: status, reason: status > 0 ? 'http_error'
+    : error instanceof Error && /evidence|storage|indexeddb|quota/i.test(`${error.name} ${error.message}`) ? 'storage_error'
+    : error instanceof Error && /timed?\s*out/i.test(`${error.name} ${error.message}`) ? 'timeout'
+    : error instanceof Error && /network/i.test(error.message) ? 'network' : 'unknown' };
+}
 /** Attempt telemetry must never prevent a capture or upload. */
 export async function appendCaptureEvidence(c: CaptureMetadata, stage: CaptureEvidenceStage, fields: CaptureEvidenceFields = {}): Promise<void> {
   try { await persistCaptureEvidence(c, stage, fields); } catch { /* Local capture/receipt durability is handled separately. */ }

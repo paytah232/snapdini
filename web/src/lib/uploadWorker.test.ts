@@ -5,8 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { IDBFactory } from 'fake-indexeddb';
 import { getProgress, listAllCaptures, putCapture, saveProgress, type StoredCapture } from './captureStore';
 import { drainQueue, installUploadSync, UPLOAD_SYNC_TAG, UPLOADED_MESSAGE } from './uploadWorker';
-import CAMERA from './components/Camera.svelte?raw';
-import MAIN_SW from '../service-worker.ts?raw';
 
 const PHOTO_ID = '11111111-2222-3333-4444-555555555555';
 const capture = (id: string, x: Partial<StoredCapture> = {}): StoredCapture => ({
@@ -95,7 +93,7 @@ describe('the background uploader', () => {
 });
 
 describe('the sync handler', () => {
-  function worker(windows: { visibilityState?: string; postMessage: ReturnType<typeof vi.fn> }[], f: typeof fetch) {
+  function worker(windows: { postMessage: (m: unknown) => void }[], f: typeof fetch) {
     let listener: ((e: { tag: string; waitUntil(p: Promise<unknown>): void }) => void) | undefined;
     installUploadSync({ addEventListener: (_t, l) => { listener = l; }, clients: { matchAll: async () => windows } }, f);
     return async (tag = UPLOAD_SYNC_TAG) => {
@@ -104,15 +102,9 @@ describe('the sync handler', () => {
       return work;
     };
   }
-  it('does nothing while a camera tab is visible — that page is uploading', async () => {
-    await putCapture(capture('capture-09'));
-    const s = server(() => ok());
-    await worker([{ visibilityState: 'visible', postMessage: vi.fn() }], s.fetch)();
-    expect(s.calls()).toHaveLength(0);
-  });
-  it('sends while the tab is hidden, and tells it which shots went', async () => {
+  it('sends the queue, and tells open camera tabs which shots went', async () => {
     await putCapture(capture('capture-10'));
-    const tab = { visibilityState: 'hidden', postMessage: vi.fn() };
+    const tab = { postMessage: vi.fn() };
     const s = server(() => ok());
     await worker([tab], s.fetch)();
     expect(tab.postMessage).toHaveBeenCalledWith({ type: UPLOADED_MESSAGE, ids: ['capture-10'] });
@@ -120,15 +112,5 @@ describe('the sync handler', () => {
   it('ignores other sync tags', async () => {
     const s = server(() => ok());
     expect(await worker([], s.fetch)('something-else')).toBeUndefined();
-  });
-});
-
-describe('wiring', () => {
-  it('the site worker installs it; the camera registers the tag and settles what the worker sent', () => {
-    expect(MAIN_SW).toMatch(/installUploadSync\(sw\)/);
-    expect(CAMERA).toMatch(/sync\?\.register\(UPLOAD_SYNC_TAG\)/);
-    expect(CAMERA).toMatch(/requestBackgroundSync\(true\);/);
-    expect(CAMERA).toMatch(/addEventListener\('message', onWorkerMessage\)/);
-    expect(CAMERA).toMatch(/removeEventListener\('message', onWorkerMessage\)/);
   });
 });

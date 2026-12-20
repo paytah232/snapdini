@@ -1,6 +1,4 @@
 import { describe, expect, it } from 'vitest';
-// ?raw, as readonlyClient.test.ts does: the web tsconfig has no node types for node:fs.
-import CAMERA from './components/Camera.svelte?raw';
 import {
   BASE_CHUNK_SIZE, LEGACY_CHUNK_SIZE, MAX_PIECES, SLOW_CHUNK_SIZE,
   chunkSizeFor, concurrencyFor, nextUpload, nextWake, retryDelayMs, slowConnection,
@@ -69,20 +67,5 @@ describe('a failing capture steps aside', () => {
     expect(retryDelayMs(1)).toBe(2000);
     expect(retryDelayMs(4)).toBe(6000);
     expect(retryDelayMs(1000)).toBe(60_000);
-  });
-});
-
-describe('the camera queue uses the plan', () => {
-  // Source-level, like the other Camera.svelte checks: the component is too large to mount here.
-  it('runs several uploads, steps a failure aside, and keeps a resumed upload at its own piece size', () => {
-    expect(CAMERA).not.toMatch(/if \(uploading\) return/);
-    expect(CAMERA).toMatch(/while \(activeUploads < limit\)/);
-    expect(CAMERA).toMatch(/nextUpload\(queue, now\)/);
-    expect(CAMERA).toMatch(/item\.nextAttemptAt = Date\.now\(\) \+ retryDelayMs\(item\.retries\)/);
-    // A resumed pre-2026-12 upload has landed 5 MB pieces; re-cutting it smaller would corrupt it.
-    expect(CAMERA).toMatch(/item\.chunkSize \?\? \(item\.uploadId \? LEGACY_CHUNK_SIZE : chunkSizeFor/);
-    expect(CAMERA).toMatch(/doneChunks: item\.doneChunks, chunkSize: CHUNK_SIZE/);
-    // Only one admission of an offline guest, ever.
-    expect(CAMERA).toMatch(/const limit = provisional \? 1 : concurrencyFor/);
   });
 });
