@@ -41,9 +41,9 @@ import {
   type LifecycleView,
 } from '../src/server/lifecycle-emails';
 import {
-  eventEndEmail, releaseReminderEmail, photosLiveEmail, type GuestView,
+  eventEndEmail, releaseReminderEmail, photosLiveEmail, photosWaitingEmail, type GuestView,
 } from '../src/server/guest-emails';
-import { galleryLinkEmail, cohostInviteEmail, emptyScopeEmail, guestInviteEmail } from '../src/server/inline-emails';
+import { galleryLinkEmail, cohostInviteEmail, emptyScopeEmail, guestInviteEmail, photosWaitingHostEmail } from '../src/server/inline-emails';
 
 // ── Sample data ──────────────────────────────────────────────────────────────
 // Realistic enough to read like a real event; fake enough that nothing here is a credential.
@@ -212,6 +212,17 @@ function build(): Sample[] {
     emptyScopeEmail({ eventName: EVENT_NAME, scope: 'all', moderationEnabled: true, waiting: 12, reviewUrl: REVIEW_URL }));
   add('21-host-no-photos', 'inline-emails.ts emptyScopeEmail', 'scope=all, moderation off, 1 guest',
     emptyScopeEmail({ eventName: EVENT_NAME, scope: 'all', moderationEnabled: false, waiting: 1, reviewUrl: REVIEW_URL }));
+
+  // 22–24. Photos still on phones (pending-uploads.ts): the guest, singular and plural, and the host.
+  add('22-guest-photos-waiting', 'guest-emails.ts photosWaitingEmail', '3 photos still on the phone',
+    photosWaitingEmail({ ...guestView, waiting: 3, cameraUrl: JOIN_URL }));
+  add('23-guest-photo-waiting-one', 'guest-emails.ts photosWaitingEmail', '1 photo (singular), no host name',
+    photosWaitingEmail({ ...guestView, hostName: '', waiting: 1, cameraUrl: JOIN_URL }));
+  add('24-host-photos-waiting', 'inline-emails.ts photosWaitingHostEmail', '3 guests, 1 already emailed, purge date shown',
+    photosWaitingHostEmail({ ownerName: HOST_NAME, eventName: EVENT_NAME,
+      guests: [{ name: 'Marcus Lee', waiting: 7 }, { name: 'Ana', waiting: 3 }, { name: 'Jo Bloggs', waiting: 1 }],
+      cameraUrl: JOIN_URL, emailedGuests: 1, acceptUntil: NOW + 20 * DAY, timezone: TZ,
+      manageUrl: `${BASE}/admin/${JOIN_CODE}` }));
 
   return out;
 }
