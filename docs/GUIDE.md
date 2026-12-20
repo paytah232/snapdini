@@ -1213,7 +1213,7 @@ plus the galleries producing the most referrals and per-photo view/download enga
   stay within, and the in-app recorder stops itself at it. Operationally, though, the server does not
   throw a clip away for running over — a recorder that flushes late, or a guest who filmed the
   speeches on their own phone because the browser cannot manage 4K, would otherwise lose the moment
-  for good. Only an absolute ceiling refuses a clip (`VIDEO_HARD_MAX_SECONDS`, default 10 minutes);
+  for good. Only an absolute ceiling refuses a clip (`VIDEO_HARD_MAX_SECONDS`, default 30 minutes);
   `VIDEO_GRACE_SECONDS` tightens it per-deployment. **Buying video at all is still required** — an
   event with no video add-on refuses video uploads outright.
   This tolerance is deliberately **not surfaced to guests**: the stated limit is the limit, or it

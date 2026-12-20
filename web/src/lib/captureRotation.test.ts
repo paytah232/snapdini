@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 // Vite's ?raw, the same way readonlyClient.test.ts reads this component. Not node:fs — the web
 // tsconfig carries no node types, so importing it passes tests and fails svelte-check.
 import CAMERA from './components/Camera.svelte?raw';
+import { completeRequest, photoForm } from './uploadRequest';
 
 /* A photo taken with the phone turned sideways used to be stored sideways, and nothing downstream
  * could fix it: canvas captures carry no EXIF, so there is no orientation tag for a viewer to
@@ -66,8 +67,10 @@ describe('capture rotation', () => {
 		// Two paths exist — single-shot POST and the chunked one for big files — and a clip or a photo
 		// on a poor connection takes the second. Fixing only the first would correct small uploads and
 		// quietly leave large ones crooked.
-		expect(CAMERA).toMatch(/form\.append\('captureRotation'/);
-		expect(CAMERA).toMatch(/captureRotation: item\.captureRotation/);
+		// Both are built by uploadRequest.ts, for the camera and its Background Sync worker alike.
+		const shot = { id: 'capture-0001', sessionToken: 't', ext: 'jpg', mediaType: 'photo' as const, captureRotation: 90 };
+		expect(photoForm(shot, new Blob(['x'])).get('captureRotation')).toBe('90');
+		expect(JSON.parse(completeRequest(shot, 'up-0001', 2).body).captureRotation).toBe(90);
 	});
 
 	it('re-asks for tilt on a restored session, and only when nothing is known', () => {

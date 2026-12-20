@@ -49,6 +49,10 @@ export interface UploadProgress {
   id: string;        // capture id
   uploadId: string;  // server reassembly id (stable across reloads)
   doneChunks: number[];
+  // The piece size this upload was cut at. Absent on uploads begun before 2026-12, which all used
+  // 5 MB pieces (uploadPlan LEGACY_CHUNK_SIZE); a resumed upload must keep its own size, because
+  // the server reassembles pieces by index.
+  chunkSize?: number;
 }
 
 function open(): Promise<IDBDatabase> {
@@ -142,6 +146,12 @@ export async function getProgress(id: string): Promise<UploadProgress | null> {
 }
 
 export async function listCaptures(joinCode: string): Promise<StoredCapture[]> {
+  return (await listAllCaptures()).filter((c) => c.joinCode === joinCode);
+}
+
+/** Every event's queued captures, oldest first. The background uploader (uploadWorker.ts) runs with
+ *  no page and so no event in mind: whatever this phone is holding, it sends. */
+export async function listAllCaptures(): Promise<StoredCapture[]> {
   if (!available()) return [];
   const db = await open();
   const all = await new Promise<StoredCapture[]>((res, rej) => {
@@ -151,5 +161,5 @@ export async function listCaptures(joinCode: string): Promise<StoredCapture[]> {
     req.onerror = () => rej(req.error);
   });
   db.close();
-  return all.filter((c) => c.joinCode === joinCode).sort((a, b) => a.createdAt - b.createdAt);
+  return all.sort((a, b) => a.createdAt - b.createdAt);
 }

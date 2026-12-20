@@ -47,3 +47,11 @@ test('updates do not force activation or delete previous build caches', () => {
   assert.equal(listeners.activate, undefined);
   assert.doesNotMatch(worker, /self\.skipWaiting\(|clients\.claim\(|caches\.delete\(/);
 });
+test('the built worker carries the Background Sync uploader, and it never touches the fetch path', () => {
+  const { listeners } = harness();
+  assert.equal(typeof listeners.sync, 'function', 'sw.js must install the upload sync handler');
+  let waited;
+  assert.equal(listeners.sync({ tag: 'unrelated', waitUntil: p => { waited = p; } }), undefined);
+  assert.equal(waited, undefined, 'other sync tags are ignored');
+  assert.match(worker, /snapdini-uploads/);
+});

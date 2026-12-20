@@ -30,7 +30,7 @@
 //
 // A caller that passes in a pre-escaped name breaks two of the three. Pass the row's value.
 import { htmlEmail } from './email';
-import { button, esc, link, para, fine, textEmail, textLink } from './email-theme';
+import { C, FONT, button, esc, link, para, fine, textEmail, textLink } from './email-theme';
 
 /** What every builder here returns. */
 export interface BuiltEmail {
@@ -261,4 +261,87 @@ export function guestInviteEmail(v: GuestInviteView): BuiltEmail {
   ]);
 
   return { subject, preheader, html: htmlEmail(`You're invited to ${safeEvent}`, body, { preheader }), text };
+}
+
+// ── Photos still on guests' phones (host notice) ─────────────────────────────
+//
+// Added 2026-12, with the owner's wording. Sent once, a few hours after the event ends, only when
+// guests' phones reported shots the server never received. The guest list is NAMES ONLY: the host
+// is asked to reach out themselves, and guests who left an email may already have been told by us,
+// so an address here would add nothing but exposure.
+
+export interface PhotosWaitingHostView {
+  /** The host's first name, or ''. */
+  ownerName: string;
+  /** The event's name, RAW. */
+  eventName: string;
+  /** Each guest's registered name and how many of their shots are waiting. At least one entry. */
+  guests: Array<{ name: string; waiting: number }>;
+  /** The event link guests reopen: the camera, which is what sends what a phone is holding. */
+  cameraUrl: string;
+  /** How many of those guests we have also emailed directly (they left an address and asked for
+   *  their photos). 0 → the line is left out. */
+  emailedGuests: number;
+  /** Last moment a late upload is still accepted: the event's media purge. null → unsaid. */
+  acceptUntil: number | null;
+  timezone?: string | null;
+  /** The host's event page. */
+  manageUrl: string;
+}
+
+const dayLabel = (ms: number, tz?: string | null): string => {
+  try {
+    return new Intl.DateTimeFormat('en-AU', { timeZone: tz || 'Australia/Brisbane', weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }).format(new Date(ms));
+  } catch {
+    return new Intl.DateTimeFormat('en-AU', { timeZone: 'UTC', weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }).format(new Date(ms));
+  }
+};
+
+export function photosWaitingHostEmail(v: PhotosWaitingHostView): BuiltEmail {
+  const people = v.guests.length;
+  const shots = v.guests.reduce((s, g) => s + g.waiting, 0);
+  const guestsWord = people === 1 ? '1 guest' : `${people} guests`;
+  const shotsWord = shots === 1 ? '1 photo' : `${shots} photos`;
+  const safe = esc(v.eventName);
+  const hi = v.ownerName ? `Hi ${esc(v.ownerName)},` : 'Hi there,';
+  const hiText = v.ownerName ? `Hi ${v.ownerName},` : 'Hi there,';
+  const title = `${guestsWord} took photos at ${safe} that haven't reached us yet`;
+  const subject = `${guestsWord} took photos at ${v.eventName} that haven't reached us yet`;
+  const preheader = `${shotsWord} are still saved on guests' phones. A quick message to them is all it takes.`;
+  const per = (n: number) => (n === 1 ? '1 photo' : `${n} photos`);
+
+  // The list as a table, not a <ul>: list bullets and padding are among the things Outlook and Gmail
+  // disagree about most (see email-theme.ts). One row per guest, name left, count right.
+  const rows = v.guests.map((g) =>
+    `<tr><td style="padding:8px 12px;border-bottom:1px solid ${C.line};color:${C.head};font-family:${FONT};font-size:15px;line-height:20px">${esc(g.name)}</td>`
+    + `<td align="right" style="padding:8px 12px;border-bottom:1px solid ${C.line};color:${C.subtle};font-family:${FONT};font-size:14px;line-height:20px;white-space:nowrap">${per(g.waiting)}</td></tr>`).join('');
+  const table = `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${C.page}" style="background-color:${C.page};border:1px solid ${C.border};border-radius:10px;margin:6px 0 14px">${rows}</table>`;
+  const linkBox = `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${C.page}" style="background-color:${C.page};border:1px solid ${C.border};border-radius:10px;margin:6px 0 14px"><tr><td style="padding:12px 14px;font-family:${FONT};font-size:16px;line-height:22px;word-break:break-all">${link(v.cameraUrl, esc(v.cameraUrl))}</td></tr></table>`;
+
+  const body = [
+    para(hi, true),
+    para(`We noticed <b>${guestsWord}</b> took <b>${shotsWord}</b> at <b>${safe}</b> that haven't reached us yet. This can happen when a phone loses signal, or the camera page is closed before its uploads finish. The photos are still saved on each guest's phone.`),
+    para(`So you don't miss out on those moments, we suggest reaching out to ${people === 1 ? 'this guest' : 'these guests'}:`),
+    table,
+    para(`Simply ask them to reopen the event link <b>on the same phone</b> they used, ideally on Wi-Fi, and Snapdini will handle the rest:`),
+    linkBox,
+    v.emailedGuests > 0
+      ? fine(`We've also emailed ${v.emailedGuests === people ? (people === 1 ? 'this guest' : 'each of them') : `the ${v.emailedGuests === 1 ? 'guest' : `${v.emailedGuests} guests`} who left an email address`} directly.`)
+      : '',
+    v.acceptUntil ? fine(`Photos taken during the event are still accepted until ${esc(dayLabel(v.acceptUntil, v.timezone))}, when the event's photos are deleted.`) : '',
+    button('Open your event &rarr;', v.manageUrl),
+  ].join('');
+
+  const text = textEmail([
+    hiText,
+    `We noticed ${guestsWord} took ${shotsWord} at ${v.eventName} that haven't reached us yet. This can happen when a phone loses signal, or the camera page is closed before its uploads finish. The photos are still saved on each guest's phone.`,
+    `So you don't miss out on those moments, we suggest reaching out to ${people === 1 ? 'this guest' : 'these guests'}:`,
+    v.guests.map((g) => `- ${g.name} (${per(g.waiting)})`).join('\n'),
+    `Simply ask them to reopen the event link on the same phone they used, ideally on Wi-Fi, and Snapdini will handle the rest:\n${v.cameraUrl}`,
+    v.emailedGuests > 0 ? `We've also emailed ${v.emailedGuests === people ? (people === 1 ? 'this guest' : 'each of them') : `the ${v.emailedGuests === 1 ? 'guest' : `${v.emailedGuests} guests`} who left an email address`} directly.` : '',
+    v.acceptUntil ? `Photos taken during the event are still accepted until ${dayLabel(v.acceptUntil, v.timezone)}, when the event's photos are deleted.` : '',
+    textLink('Open your event', v.manageUrl),
+  ]);
+
+  return { subject, preheader, html: htmlEmail(title, body, { preheader }), text };
 }

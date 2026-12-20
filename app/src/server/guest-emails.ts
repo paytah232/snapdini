@@ -252,3 +252,46 @@ export function photosLiveEmail(v: PhotosLiveView): GuestMessage {
   ]);
   return { subject, preheader, html: shell(preheader, inner, v), text };
 }
+
+// ── 4. Photos still on their phone ───────────────────────────────────────────
+//
+// Added 2026-12. The camera saves every shot on the phone first and uploads it after; a guest on weak
+// signal, or who closes the page too soon, can leave shots there. They are not lost — reopening the
+// event link on the same phone sends them — but the guest has no way to know. This tells them, once.
+// Factual by the rule at the top of this file: their photos, the event, the link. Nothing else.
+
+export interface PhotosWaitingView extends GuestView {
+  /** How many of their shots the server has not received. Always at least 1. */
+  waiting: number;
+  /** The event link to reopen. It must be the camera, not the gallery: only the camera page sends
+   *  what the phone is holding. */
+  cameraUrl: string;
+}
+
+export function photosWaitingEmail(v: PhotosWaitingView): GuestMessage {
+  const n = v.waiting === 1 ? '1 photo' : `${v.waiting} photos`;
+  const them = v.waiting === 1 ? 'it' : 'them';
+  const subject = v.waiting === 1
+    ? `A photo from ${v.eventName} hasn't reached us yet`
+    : `${v.waiting} photos from ${v.eventName} haven't reached us yet`;
+  const one = v.waiting === 1;
+  const preheader = one
+    ? `It is saved on your phone. Open the event link on that phone and it will finish uploading.`
+    : `They are saved on your phone. Open the event link on that phone and they will finish uploading.`;
+  const heading = `Your ${one ? 'photo' : 'photos'} from ${v.eventName} ${one ? 'is' : 'are'} still on your phone`;
+  const inner = [
+    h2(esc(heading)),
+    p(hi(v.guestName), true),
+    p(`<b>${n}</b> you took at ${hostedBy(v)} ${v.waiting === 1 ? "hasn't" : "haven't"} reached us yet. ${v.waiting === 1 ? 'It is' : 'They are'} saved on the phone you took ${them} with, so nothing is lost. This usually happens when the signal drops or the page is closed before the upload finishes.`),
+    p(`Open the event link <b>on that same phone</b>, ideally on Wi-Fi, and Snapdini will send ${them} automatically. Keep the page open for a minute while it finishes.`),
+    btn('Finish uploading', v.cameraUrl),
+  ].join('');
+  const text = guestText(v, [
+    heading,
+    hiText(v.guestName),
+    `${n} you took at ${hostedByText(v)} ${v.waiting === 1 ? "hasn't" : "haven't"} reached us yet. ${v.waiting === 1 ? 'It is' : 'They are'} saved on the phone you took ${them} with, so nothing is lost. This usually happens when the signal drops or the page is closed before the upload finishes.`,
+    `Open the event link on that same phone, ideally on Wi-Fi, and Snapdini will send ${them} automatically. Keep the page open for a minute while it finishes.`,
+    textLink('Finish uploading', v.cameraUrl),
+  ]);
+  return { subject, preheader, html: shell(preheader, inner, v), text };
+}

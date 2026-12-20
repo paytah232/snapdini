@@ -8,37 +8,43 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { cspReportLines } from '../csp-report';
 
 const SRC = fs.readFileSync(path.join(__dirname, '..', 'index.ts'), 'utf8');
 // Searched FROM the handler, not from the top of the file: `app.use('/api', apiBackstop)` also
 // appears in a comment further up, so a plain indexOf finds that one and the slice runs backwards
 // — producing an empty string that every assertion below then "fails" against for the wrong reason.
 const START = SRC.indexOf("app.post('/api/csp-report'");
-const handler = SRC.slice(START, SRC.indexOf("app.use('/api', apiBackstop)", START));
+const handler = SRC.slice(START, SRC.indexOf("app.use('/api', guestUploads.identify, apiBackstop", START));
 // If either marker ever moves, say so here rather than letting every test fail as a mystery.
 if (START < 0 || !handler) throw new Error('csp-report handler not found in index.ts — update the markers');
 
 describe('CSP reports', () => {
-  test('logs the blocked ORIGIN, never the URL', () => {
-    // originOf() is the whole guard: a full blocked-uri can carry a query string of its own.
-    assert.match(handler, /blocked = originOf\(/);
-    assert.ok(!/blockedURL\s*\)?\s*\}/.test(handler.replace(/originOf\([^)]*\)/g, '')),
-      'blocked-uri must only ever reach the log through originOf');
-  });
+  // What reaches the log is decided by cspReportLines (csp-report.ts); these feed it the payloads
+  // browsers really send and read what it would print.
+  const TOKEN = 'rcv_s3cretRecoveryToken';
+  const legacy = { 'csp-report': {
+    'document-uri': `https://snapdini.com/e/wedding?recover=${TOKEN}`,
+    'blocked-uri': `https://evil.example/collect?join=ABCD1234&t=${TOKEN}`,
+    'effective-directive': 'img-src' } };
+  const reportingApi = [{ type: 'csp-violation', body: {
+    documentURL: `https://snapdini.com/join/ABCD1234?token=${TOKEN}`,
+    blockedURL: 'https://www.googleadservices.com/pagead/conversion/123?label=x',
+    effectiveDirective: 'script-src-elem' } }];
 
-  test('logs the document PATH, never its query string', () => {
-    // `new URL(...).pathname` drops ?token=… — the part that would be the actual leak.
-    assert.match(handler, /new URL\(String\(r\.documentURL[^)]*\)\)\.pathname/);
-    assert.ok(!handler.includes('documentURI}') && !handler.includes('${r.documentURL}'),
-      'the document URL must never be interpolated whole');
+  test('logs the blocked ORIGIN and the document PATH, never a query string or token', () => {
+    const [line] = cspReportLines(legacy, 'application/csp-report');
+    assert.equal(line, '[csp] img-src blocked=https://evil.example on=/e/wedding');
+    assert.ok(!line.includes(TOKEN) && !line.includes('ABCD1234'));
   });
 
   test('accepts both report shapes, because browsers disagree', () => {
-    // Old: {"csp-report": {...}} with hyphenated keys. Reporting API: [{ body: {...} }] camelCase.
-    assert.match(handler, /Array\.isArray\(body\)/);
-    assert.match(handler, /csp-report/);
-    assert.match(handler, /r\?\.body/);
-    assert.match(handler, /\['effective-directive'\]/);
+    assert.deepEqual(cspReportLines(reportingApi, 'application/reports+json'),
+      ['[csp] script-src-elem blocked=https://www.googleadservices.com on=/join/ABCD1234']);
+  });
+
+  test('reads at most five reports from one payload', () => {
+    assert.equal(cspReportLines(Array(40).fill(reportingApi[0]), 'application/reports+json').length, 5);
   });
 
   test('is bounded in every direction an open endpoint can be pushed', () => {
@@ -54,7 +60,6 @@ describe('CSP reports', () => {
     // that matters: the cap can be tuned, the "never answer a report with a retryable error" cannot.
     assert.match(handler, /entity\.too\.large/);
     assert.match(handler, /entity\.too\.large.*\n?.*res\.status\(204\)\.end\(\)/);
-    assert.match(handler, /reports\.slice\(0, 5\)/);
     assert.match(handler, /cspReportLimiter/);
     assert.match(SRC, /const cspReportLimiter = rateLimit\(/);
   });
@@ -78,5 +83,20 @@ describe('the face-matching boot line', () => {
     // line to name an internal document; that document should never have been in a public repo, so
     // the test was holding a leak in place. The obligation is the thing worth asserting.
     assert.match(boot, /privacy review is signed off/);
+  });
+});
+
+describe('an unreadable CSP report', () => {
+  // 120 of 306 reports in three days logged as "? blocked= on=?". The replacement line names the
+  // report type, content type and key NAMES so the shape can be learned — and no value, since any
+  // value may be a URL holding a join code.
+  test('logs its shape — type, content type, key names — and none of its values', () => {
+    const odd = [{ type: 'intervention', url: 'https://snapdini.com/e/x?recover=rcv_SECRET', body: { message: 'https://snapdini.com/join/ABCD1234', sourceFile: 'a.js' } }];
+    const lines = cspReportLines(odd, 'application/reports+json; charset=utf-8');
+    assert.deepEqual(lines, ['[csp] unreadable type=intervention ct=application/reports+json keys=type,url,body body=message,sourceFile']);
+  });
+  test('an empty or junk body logs a shape line rather than throwing', () => {
+    assert.deepEqual(cspReportLines({}, undefined), ['[csp] unreadable type=- ct=- keys=- body=-']);
+    assert.deepEqual(cspReportLines(null, 'text/plain'), []);
   });
 });

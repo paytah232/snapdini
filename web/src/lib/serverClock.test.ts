@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CLOCK_DEADBAND_MS, clockSynced, noteServerDate, resetServerClock, serverNow, serverOffsetMs } from './serverClock';
 import API from './api?raw';
 import CAMERA from './components/Camera.svelte?raw';
+import { completeRequest, photoForm } from './uploadRequest';
 
 /* Reading the server's clock off a header we were already being sent.
  *
@@ -182,8 +183,10 @@ describe('when a capture began', () => {
 		//
 		// It was already on the queue item and simply never left the phone, which is the kind of
 		// gap that survives precisely because nothing is visibly broken by it.
-		expect(CAMERA).toContain("form.append('durationSecs', String(item.durationSecs))");
-		expect(CAMERA).toContain('durationSecs: item.durationSecs }),');
+		// On both paths, from the builders the camera sends through (uploadRequest.ts).
+		const clip = { id: 'capture-0001', sessionToken: 't', ext: 'mp4', mediaType: 'video' as const, durationSecs: 14 };
+		expect(photoForm(clip, new Blob(['x'])).get('durationSecs')).toBe('14');
+		expect(JSON.parse(completeRequest(clip, 'up-0001', 2).body).durationSecs).toBe(14);
 	});
 
 	it('cannot be passed a key the queue item does not have', () => {

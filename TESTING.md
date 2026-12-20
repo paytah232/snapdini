@@ -154,6 +154,10 @@ on their own.
   (`FACE_ENROL_RATE_LIMIT`; see docs/DEVELOPMENT.md). `run.mjs` lifts `ADMIN_EMAIL`/`ADMIN_PASSWORD` off the
   local dev container when they aren't in your environment, so the operator-only assertions run
   by default instead of silently skipping (they were skipping, and it hid ~22 tests).
+- **Real-Postgres app tests** (`app/src/server/__tests__/db/`, not part of `test:unit`): code whose
+  behaviour IS its SQL, run against a throwaway, freshly migrated database. The name must contain
+  `test` or the run refuses. From `app/`:
+  `docker exec snapdini-dev-db createdb -U snapdini snapdini_x_test && DATABASE_URL=postgres://snapdini:snapdini@<dev-db-ip>:5432/snapdini_x_test npm run test:db; docker exec snapdini-dev-db dropdb -U snapdini snapdini_x_test`
 - The integration suite is an orchestrator (`testsuite/run.mjs`) over per-area specs in
   `testsuite/specs/`, run as separate processes in a concurrency pool. Useful flags:
   `--only=<substring>` (one spec — a few seconds), `--jobs=N`, `--serial`, `--list`.

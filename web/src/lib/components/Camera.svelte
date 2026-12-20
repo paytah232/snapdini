@@ -30,8 +30,10 @@
   import { showToast, hideToast, toast } from '$lib/toast';
   import Toast from '$lib/components/Toast.svelte';
   import { reportClientError } from '$lib/report';
-  import { appendCaptureEvidence, remapCaptureEvidence, flushCaptureEvidence, type CaptureMetadata } from '$lib/captureEvidence';
+  import { appendCaptureEvidence, remapCaptureEvidence, flushCaptureEvidence, failureEvidence, type CaptureMetadata } from '$lib/captureEvidence';
   import { putCapture, delCapture, listCaptures, saveProgress, getProgress, acknowledgeCapture } from '$lib/captureStore';
+  import { LEGACY_CHUNK_SIZE, chunkSizeFor, concurrencyFor, nextUpload, nextWake, retryDelayMs, UPLOAD_SYNC_TAG, UPLOADED_MESSAGE, type ConnectionHint } from '$lib/uploadPlan';
+  import { chunkForm, chunkHeaders, completeRequest, isFinalRefusal, newUploadId, photoForm, uploadHeaders, type UploadSubject } from '$lib/uploadRequest';
   import Lightbox from '$lib/components/Lightbox.svelte';
   import PhotoCard from '$lib/components/PhotoCard.svelte';
   import DownloadIcon from '$lib/components/DownloadIcon.svelte';
@@ -270,7 +272,7 @@
   // Fires once when the roll is actually spent, which is the closest thing to "the guest finished".
   let rollReported = false;
   $: if (outOfShots && !rollReported && ownCount > 0) { rollReported = true; trackEvent('roll_completed', { shots: ownCount }, ev?.joinCode); }
-  let videoHardMaxSecs = 600;   // server's absolute ceiling; the event's own limit is a price tier
+  let videoHardMaxSecs = 1800;   // server's absolute ceiling (until /api/config says); the event's own limit is a price tier
   // A guest gets a brief chance to take back a shot they have just fluffed — a thumb over the lens,
   // a blink. Short on purpose: the window is what stops "delete and reshoot" becoming an unlimited
   // roll. Mirrors PHOTO_DELETE_WINDOW_SECONDS on the server; the server is the authority.
@@ -424,7 +426,7 @@
   let aspect = '1:1';
 
   // upload queue
-  interface QueueItem { id: string; blob: Blob; mediaType: 'photo' | 'video'; source: 'capture' | 'upload'; ext: string; status: 'pending' | 'uploading' | 'done' | 'error'; error?: string; progress?: number; size: number; durationSecs?: number; w?: number; h?: number; retries?: number; uploadId?: string; challengeId?: string; doneChunks?: number[]; captureOrientation?: 'portrait' | 'landscape'; captureShape?: string; captureRotation?: number; captureTurn?: number; capturedAt?: number; sessionToken?: string; blocked?: boolean; volatile?: boolean; }
+  interface QueueItem { id: string; blob: Blob; mediaType: 'photo' | 'video'; source: 'capture' | 'upload'; ext: string; status: 'pending' | 'uploading' | 'done' | 'error'; error?: string; progress?: number; size: number; durationSecs?: number; w?: number; h?: number; retries?: number; uploadId?: string; challengeId?: string; doneChunks?: number[]; chunkSize?: number; nextAttemptAt?: number; captureOrientation?: 'portrait' | 'landscape'; captureShape?: string; captureRotation?: number; captureTurn?: number; capturedAt?: number; sessionToken?: string; blocked?: boolean; volatile?: boolean; }
   const MAX_UPLOAD_RETRIES = 5;   // auto-retry a failing upload this many times (with backoff) before asking the user
   // ── Photo missions ─────────────────────────────────────────────────────────
   //
@@ -542,7 +544,15 @@
     : pendingCount && (uploadWaiting || (recoveryEnabled && $recoveryState)) ? 'queue'
     : recoveryEnabled && $recoveryState ? 'outage' : '';
   $: if (!recoveryNotice) dismissedRecoveryNotice = '';
-  let uploading = false;
+  // How many captures are uploading right now. It was a single `uploading` flag, so the queue sent one
+  // capture at a time and a capture that kept failing held every later shot behind it (December 2026:
+  // one guest's six later photos never started). See uploadPlan.ts.
+  let activeUploads = 0;
+  // A read-only replica answers every upload with 503 until the other site recovers. One pause for the
+  // whole queue, rather than each capture discovering it for itself.
+  let pausedUntil = 0;
+  let wakeTimer: ReturnType<typeof setTimeout> | null = null;
+  let wakeAt = 0;
   let capturing = false;          // one capture at a time (guards rapid double-taps)
   const iosDevice = isIOS();      // decided once: the control it hides must not flicker
   // Which app's embedded browser this is, if any. Decided once — the UA does not change.
@@ -754,7 +764,7 @@
     // The server ceiling, not the event tier — see the upload handler for why they differ.
     try {
       const cfg = await getConfig();
-      videoHardMaxSecs = cfg.videoHardMaxSeconds ?? 600;
+      videoHardMaxSecs = cfg.videoHardMaxSeconds ?? 1800;
       if (cfg.photoDeleteWindowSeconds) undoWindowMs = cfg.photoDeleteWindowSeconds * 1000;
     } catch { /* keep the defaults */ }
     // Apply the event's theme straight away so the JOIN screen (button, colours) is themed too —
@@ -1177,6 +1187,7 @@
   function onVisibility() {
     if (document.hidden) {
       if (recording) toggleRecord();   // saves the clip; iOS would otherwise corrupt it
+      requestBackgroundSync();         // leaving with shots still queued: let the worker finish them
       if (screen === 'camera') stopCamera();
       stopEndWatch();
     } else {
@@ -1213,7 +1224,8 @@
     // onDestroy also runs during SSR, where `document` is undefined — guard it.
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
     if (typeof navigator !== 'undefined') navigator.mediaDevices?.removeEventListener?.('devicechange', refreshCameras);
-    if (typeof window !== 'undefined') { window.removeEventListener('online', autoRetry); window.removeEventListener('pagehide', stopCamera); window.removeEventListener('pageshow', onPageShow); }
+    if (typeof navigator !== 'undefined') navigator.serviceWorker?.removeEventListener('message', onWorkerMessage);
+    if (typeof window !== 'undefined') { window.removeEventListener('online', onOnline); if (wakeTimer) clearTimeout(wakeTimer); window.removeEventListener('pagehide', stopCamera); window.removeEventListener('pageshow', onPageShow); }
     if (retryTimer) clearInterval(retryTimer);
     stopEndWatch();   // a 1 Hz interval polling getEvent() outlives the component otherwise
     nativeWake?.();   // a pending 'they came back' listener outlives the component otherwise
@@ -1374,7 +1386,10 @@
     if (rollCheck && rollIsDone()) await openGallery();
     else await startCamera();
     if (typeof window !== 'undefined') {
-      window.addEventListener('online', autoRetry);
+      window.addEventListener('online', onOnline);
+      navigator.serviceWorker?.addEventListener('message', onWorkerMessage);
+      // .ready, not getRegistration(): on a first visit the worker registers after this runs.
+      navigator.serviceWorker?.ready.then((r) => { syncRegistration = r; }).catch(() => {});
       retryTimer = setInterval(autoRetry, 15000);
       startEndWatch();
     }
@@ -3093,7 +3108,7 @@
         // fallback for rows stored before capturedAt existed: it is written at the same instant, so
         // it is the same number, and an older row is better served by it than by nothing.
         return { id: s.id, sessionToken: s.sessionToken, challengeId: s.challengeId, blob: s.blob, mediaType: s.mediaType, source: s.source ?? 'capture', ext: s.ext, status: 'pending' as const, size: s.blob?.size ?? 0,
-          uploadId: p?.uploadId, doneChunks: p?.doneChunks,
+          uploadId: p?.uploadId, doneChunks: p?.doneChunks, chunkSize: p?.chunkSize,
           capturedAt: s.capturedAt ?? s.createdAt, captureTurn: s.captureTurn,
           captureRotation: s.captureRotation, captureOrientation: s.captureOrientation,
           captureShape: s.captureShape };
@@ -3107,6 +3122,43 @@
       storageFailure = true; serverRemaining = 0;
       showToast('This device could not read your saved captures. Keep this page open and try again shortly.', true);
     }
+  }
+
+  // The connection just came back: whatever was waiting out a retry delay may go now.
+  function onOnline() {
+    for (const it of queue) it.nextAttemptAt = undefined;
+    autoRetry();
+  }
+
+  /* BACKGROUND SYNC (Android Chrome; uploadWorker.ts). As the page is hidden or closed with shots
+     still queued, ask the browser to wake our service worker when the phone is next online — page
+     open or not. That saves the shots of a guest who pockets the phone or closes the tab in a dead
+     spot. Only on the way out, so an open camera does its own uploading. The registration is held
+     from start-up, so the call on the way out starts at once rather than after an await a closing
+     tab may not live to finish. Feature-detected: iOS has no Background Sync, and there the
+     emails (pending-uploads.ts) ask the guest to reopen the link instead. */
+  type SyncRegistration = ServiceWorkerRegistration & { sync?: { register(tag: string): Promise<void> } };
+  let syncRegistration: SyncRegistration | undefined;
+  function requestBackgroundSync() {
+    const waiting = queue.some((q) => q.status !== 'done' && !q.blocked && !(q.sessionToken ?? sessionToken ?? '').startsWith('offline_'));
+    if (waiting) syncRegistration?.sync?.register(UPLOAD_SYNC_TAG)
+      .catch(() => { /* not allowed or not supported: the queue waits for the page, as before */ });
+  }
+
+  /** The worker sent some of our queue while this page was hidden. Settle those items here rather
+   *  than send them again (which the server would accept as a replay, at the cost of the bytes). */
+  function onWorkerMessage(e: MessageEvent) {
+    const d = e.data as { type?: string; ids?: unknown } | null;
+    if (d?.type !== UPLOADED_MESSAGE || !Array.isArray(d.ids)) return;
+    const ids = new Set(d.ids.filter((x): x is string => typeof x === 'string'));
+    let changed = false;
+    for (const it of queue) {
+      if (!ids.has(it.id) || it.status === 'done' || it.status === 'uploading') continue;
+      it.status = 'done'; it.progress = 100; it.error = undefined; it.nextAttemptAt = undefined;
+      persisting.delete(it.id);
+      changed = true;
+    }
+    if (changed) { queue = queue; nowTick = Date.now(); void refreshGalleryIfOpen(); }
   }
 
   // Auto-retry failed items when the connection / server come back.
@@ -3125,61 +3177,31 @@
   // Cloudflare's ~100MB body cap, and — with the resume state persisted per part — a suspended or
   // reloaded tab continues from the last landed part instead of restarting. Photos (< one chunk)
   // still upload in a single request.
-  const CHUNK_SIZE = 5 * 1024 * 1024;
+  // Pieces are ~1 MB now (512 KB on a slow connection), not 5 MB: see uploadPlan.ts for why.
+  const connectionHint = (): ConnectionHint | null =>
+    (typeof navigator !== 'undefined' && (navigator as Navigator & { connection?: ConnectionHint }).connection) || null;
+  /** The piece size for this capture: its own recorded size if it has begun, else a fresh one. */
+  const chunkSizeOf = (item: QueueItem) =>
+    item.chunkSize ?? (item.uploadId ? LEGACY_CHUNK_SIZE : chunkSizeFor(item.blob.size, connectionHint()));
   const CHUNK_RETRIES = 4;   // per-part retries (with backoff) before the item's overall retry kicks in
   const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+  /** The fields the upload requests carry (uploadRequest.ts), with the session this item belongs to. */
+  function uploadSubject(item: QueueItem): UploadSubject {
+    return { ...item, sessionToken: item.sessionToken ?? sessionToken! };
+  }
   function captureMetadata(item: QueueItem): CaptureMetadata {
     return { id: item.id, joinCode: ev?.joinCode ?? identifier,
       sessionToken: item.sessionToken ?? sessionToken ?? '', blob: item.blob };
-  }
-  function evidenceFailure(error: unknown) {
-    const status = error instanceof ApiError ? error.status : 0;
-    return { httpStatus: status, reason: status > 0 ? 'http_error'
-      : error instanceof Error && /evidence|storage|indexeddb|quota/i.test(`${error.name} ${error.message}`) ? 'storage_error'
-      : error instanceof Error && /timed?\s*out/i.test(error.message) ? 'timeout'
-      : error instanceof Error && /network/i.test(error.message) ? 'network' : 'unknown' };
   }
 
   // Single-shot upload (XHR so we get a live progress %). Resolves the server's { photosRemaining }.
   function uploadSingle(item: QueueItem): Promise<{ photosRemaining: number; photoId?: string }> {
     return new Promise((resolve, reject) => {
-      const form = new FormData();
-      form.append('photo', item.blob, `media.${item.ext}`);
-      form.append('sessionToken', item.sessionToken ?? sessionToken!);
-      form.append('captureId', item.id);
-      form.append('source', item.source);
-      if (item.challengeId) form.append('challengeId', item.challengeId);
-      if (item.captureOrientation) form.append('captureOrientation', item.captureOrientation);
-      if (item.captureShape) form.append('captureShape', item.captureShape);
-      if (item.captureRotation) form.append('captureRotation', String(item.captureRotation));
-      // !== undefined, not truthiness: a measured turn of ZERO is a real reading — the phone was
-      // square with the page — and is the thing that tells the badge a correctly-framed landscape
-      // shot needs no mark. Dropped as falsy, it arrived as NULL ("never measured") on the path
-      // most photos take, quietly collapsing the very distinction 0069 exists to record.
-      if (item.captureTurn !== undefined) form.append('captureTurn', String(item.captureTurn));
-      if (item.capturedAt) form.append('capturedAt', String(item.capturedAt));
-      // HOW LONG THE CAMERA RAN, which is the other half of `capturedAt` for a clip.
-      //
-      // `capturedAt` is now stamped at record START, so the server knows when the capture began —
-      // but it cannot know from that alone whether a stamp came from a client that does it that
-      // way or from an older one that stamped it at stop. There is no version marker on the wire
-      // and no honest way to sniff the difference, so the gate has to honour BOTH readings: it
-      // treats the stamp as somewhere inside a window of the clip's length either side.
-      //
-      // With no duration on the wire that window falls back to the maximum clip the server will
-      // keep — ten minutes — which is a lot of slack to leave open. Sending the real figure closes
-      // it to the length of this particular clip, which for a fifteen-second take is fifteen
-      // seconds. The value was already on the queue item and simply never left the phone.
-      // `!= null`, not truthiness. recSecs counts whole seconds from 0, so every clip under a
-      // second reports 0 — and 0 is a real duration, not a missing one. Dropped, it sent nothing
-      // and the server had to fall back to assuming the longest clip it accepts, which is the
-      // opposite of what the shortest possible clip should buy.
-      if (item.durationSecs != null) form.append('durationSecs', String(item.durationSecs));
+      const subject = uploadSubject(item);
       const xhr = new XMLHttpRequest();
       xhr.open('POST', '/api/photos');
-      xhr.setRequestHeader('X-Session-Token', item.sessionToken ?? sessionToken!);
-      xhr.setRequestHeader('X-Capture-Id', item.id);
+      for (const [k, v] of Object.entries(uploadHeaders(subject))) xhr.setRequestHeader(k, v);
       xhr.upload.onprogress = (e) => { if (e.lengthComputable) { item.progress = Math.round((e.loaded / e.total) * 100); queue = queue; } };
       xhr.onload = () => {
         let d: { photosRemaining: number; error?: string } | null = null;
@@ -3193,7 +3215,7 @@
       };
       xhr.onerror = () => reject(new Error('Network error'));
       xhr.ontimeout = () => reject(new Error('Upload timed out'));
-      xhr.send(form);
+      xhr.send(photoForm(subject, item.blob));
     });
   }
 
@@ -3204,49 +3226,43 @@
   // retry individually with backoff before failing the item.
   async function uploadChunked(item: QueueItem): Promise<{ photosRemaining: number; photoId?: string }> {
     const blob = item.blob;
+    const subject = uploadSubject(item);
+    const CHUNK_SIZE = chunkSizeOf(item);
+    item.chunkSize = CHUNK_SIZE;
     const total = Math.ceil(blob.size / CHUNK_SIZE);
     // Reuse a persisted upload id when resuming; otherwise mint a fresh one and record it.
     let uploadId = item.uploadId;
     if (!uploadId) {
-      uploadId = ((typeof crypto !== 'undefined' && crypto.randomUUID)
-        ? crypto.randomUUID() : (String(item.size) + Math.random().toString(36).slice(2))).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64);
+      uploadId = newUploadId();
       item.uploadId = uploadId;
       item.doneChunks = [];
     }
     const done = new Set<number>(item.doneChunks || []);
-    const persist = () => { item.doneChunks = [...done]; saveProgress({ id: item.id, uploadId: uploadId!, doneChunks: item.doneChunks }).catch(() => {}); };
+    const persist = () => { item.doneChunks = [...done]; saveProgress({ id: item.id, uploadId: uploadId!, doneChunks: item.doneChunks, chunkSize: CHUNK_SIZE }).catch(() => {}); };
     const setProgress = (frac: number) => { item.progress = Math.min(99, Math.round(((done.size + frac) / total) * 100)); queue = queue; };
     setProgress(0);
     const sendChunk = (index: number) => new Promise<void>((resolve, reject) => {
       const start = index * CHUNK_SIZE;
-      const form = new FormData();
-      form.append('chunk', blob.slice(start, Math.min(blob.size, start + CHUNK_SIZE)), 'part');
-      form.append('sessionToken', item.sessionToken ?? sessionToken!);
-      form.append('captureId', item.id);
-      form.append('uploadId', uploadId!);
-      form.append('index', String(index));
-      form.append('total', String(total));
       const xhr = new XMLHttpRequest();
       xhr.open('POST', '/api/photos/chunk');
-      xhr.setRequestHeader('X-Session-Token', item.sessionToken ?? sessionToken!);
-      xhr.setRequestHeader('X-Capture-Id', item.id);
-      xhr.setRequestHeader('X-Upload-Id', uploadId!);
-      xhr.setRequestHeader('X-Upload-Index', String(index));
-      xhr.setRequestHeader('X-Upload-Total', String(total));
+      for (const [k, v] of Object.entries(chunkHeaders(subject, uploadId!, index, total))) xhr.setRequestHeader(k, v);
       xhr.upload.onprogress = (e) => { if (e.lengthComputable) setProgress(e.loaded / e.total); };
       xhr.onload = () => { (xhr.status >= 200 && xhr.status < 300) ? resolve()
         : reject(new ApiError(`Chunk ${index} failed (${xhr.status})`, xhr.status)); };
       xhr.onerror = () => reject(new Error('Network error'));
-      xhr.send(form);
+      xhr.send(chunkForm(subject, uploadId!, index, total, blob.slice(start, Math.min(blob.size, start + CHUNK_SIZE))));
     });
     const sendWithRetry = async (index: number) => {
       for (let attempt = 0; ; attempt++) {
-        await appendCaptureEvidence(captureMetadata(item), 'upload_started', {
+        // The first piece and every retry, not every piece: with 1 MB pieces a clip is hundreds of
+        // them, and the guest's evidence journal is capped (5000 rows). The server records each
+        // piece it accepts on its own side, so nothing is lost by not saying "started" each time.
+        if (index === 0 || attempt > 0) await appendCaptureEvidence(captureMetadata(item), 'upload_started', {
           uploadId, chunkIndex: index, chunkTotal: total, bytes: Math.min(CHUNK_SIZE, blob.size - index * CHUNK_SIZE) });
         try { await sendChunk(index); return; }
         catch (e) {
           await appendCaptureEvidence(captureMetadata(item), 'upload_failed', {
-            uploadId, chunkIndex: index, chunkTotal: total, ...evidenceFailure(e) });
+            uploadId, chunkIndex: index, chunkTotal: total, ...failureEvidence(e) });
           if (attempt >= CHUNK_RETRIES) throw e;
           await sleep(Math.min(8000, 500 * 2 ** attempt));
         }
@@ -3259,12 +3275,7 @@
       persist();
       setProgress(0);
     }
-    const complete = () => fetch('/api/photos/complete', {
-      method: 'POST', headers: { 'Content-Type': 'application/json',
-        'X-Session-Token': item.sessionToken ?? sessionToken!, 'X-Capture-Id': item.id,
-        'X-Upload-Id': uploadId!, 'X-Upload-Total': String(total) }, credentials: 'same-origin',
-      body: JSON.stringify({ sessionToken: item.sessionToken ?? sessionToken, captureId: item.id, uploadId, total, ext: item.ext, mediaType: item.mediaType, source: item.source, challengeId: item.challengeId, captureOrientation: item.captureOrientation, captureShape: item.captureShape, captureRotation: item.captureRotation, captureTurn: item.captureTurn, capturedAt: item.capturedAt, durationSecs: item.durationSecs }),
-    });
+    const complete = () => fetch('/api/photos/complete', { method: 'POST', credentials: 'same-origin', ...completeRequest(subject, uploadId!, total) });
     let res = await complete();
     if (res.status === 409) {   // server missing some parts → resend them, then retry complete
       const body = await res.json().catch(() => ({ missing: [] as number[] }));
@@ -3361,16 +3372,45 @@
   }
 
 
-  async function processQueue() {
-    if (uploading) return;
+  /** Wake the queue at `at` (a retry delay ending, or the read-only pause lifting). One timer, kept
+   *  at the soonest moment anything becomes sendable. */
+  function wakeQueueAt(at: number | null) {
+    if (at === null) return;
+    if (wakeTimer && wakeAt <= at) return;
+    if (wakeTimer) clearTimeout(wakeTimer);
+    wakeAt = at;
+    wakeTimer = setTimeout(() => { wakeTimer = null; wakeAt = 0; processQueue(); }, Math.max(0, at - Date.now()) + 50);
+  }
+
+  /** Start as many uploads as the connection allows (uploadPlan.concurrencyFor). Safe to call at any
+   *  time and as often as anyone likes: it only ever tops the number in flight up to the limit. */
+  function processQueue() {
     // uploads pause while recording. A chunked multi-megabyte upload competes with the hardware
     // encoder for CPU, memory bandwidth and the network radio, which is why the same phone can
     // record 4K perfectly one moment and stutter badly the next — it depends entirely on whether
     // a previous capture happened to still be going up. Recording wins; the queue resumes after.
+    // (Uploads already in flight finish; only new ones wait.)
     if (recording) return;
-    const item = queue.find((q) => q.status === 'pending');
-    if (!item) return;
-    uploading = true; item.status = 'uploading'; item.progress = 0; queue = queue;
+    const now = Date.now();
+    if (now < pausedUntil) { wakeQueueAt(pausedUntil); return; }
+    // An offline guest's first upload ADMITS them (admitProvisional below) and rewrites every queued
+    // capture's token. That must happen exactly once, so while any capture still carries an offline
+    // token, one upload at a time.
+    const provisional = recoveryEnabled && queue.some((q) => (q.sessionToken ?? sessionToken)?.startsWith('offline_'));
+    const limit = provisional ? 1 : concurrencyFor(connectionHint());
+    let started = false;
+    while (activeUploads < limit) {
+      const item = nextUpload(queue, now);
+      if (!item) break;
+      activeUploads++; started = true;
+      item.status = 'uploading'; item.progress = 0;
+      void uploadOne(item).finally(() => { activeUploads--; processQueue(); });
+    }
+    if (started) queue = queue;
+    wakeQueueAt(nextWake(queue, now));
+  }
+
+  async function uploadOne(item: QueueItem) {
     try {
       await persisting.get(item.id); // Never delete a receipt before its IndexedDB write settles.
       if (recoveryEnabled && ev && (item.sessionToken ?? sessionToken)?.startsWith('offline_')) {
@@ -3398,7 +3438,9 @@
         recoveryState.set(false);
       }
       await appendCaptureEvidence(captureMetadata(item), 'upload_started', { uploadId: item.uploadId });
-      const data = (item.blob.size > CHUNK_SIZE || item.uploadId) ? await uploadChunked(item) : await uploadSingle(item);
+      // Anything bigger than one piece goes up in pieces — which now includes nearly every photo, so a
+      // dropped connection costs one small piece and the upload resumes from the next.
+      const data = (item.blob.size > chunkSizeOf(item) || item.uploadId) ? await uploadChunked(item) : await uploadSingle(item);
       // Journal the received server receipt durably before removing the local original.
       await acknowledgeCapture(captureMetadata(item), data.photoId);
       void flushCaptureEvidence();
@@ -3424,7 +3466,7 @@
       persisting.delete(item.id);
     } catch (e) {
       const errMsg = e instanceof Error ? e.message : 'Upload failed';
-      await appendCaptureEvidence(captureMetadata(item), 'upload_failed', { uploadId: item.uploadId, ...evidenceFailure(e) });
+      await appendCaptureEvidence(captureMetadata(item), 'upload_failed', { uploadId: item.uploadId, ...failureEvidence(e) });
       void flushCaptureEvidence();
       // "No shots remaining" is a settled answer, not a transient failure. Retrying it five times
       // with backoff spams the server and makes the guest watch the same refusal repeatedly before
@@ -3434,11 +3476,9 @@
         serverRemaining = 0;
         item.status = 'error'; item.error = 'Roll full — saved here; save a copy or ask the host'; item.blocked = true; queue = queue;
         untickMission(item.challengeId);                 // …so its tick would be a lie
-        uploading = false;
         showToast(canBuyShots || canAskHost
           ? "That's your roll — ask the host or top up below"
           : "That's your roll — no shots left");
-        processQueue();
         return;
       }
       /* PAUSED, not failed — the server is serving from a read-only replica while the other site
@@ -3454,13 +3494,13 @@
         uploadWaiting = true;
         if (recoveryEnabled) recoveryState.set(true);
         item.status = 'pending'; item.error = undefined;
-        queue = queue; uploading = false;
-        setTimeout(() => processQueue(), 20_000);
+        pausedUntil = Math.max(pausedUntil, Date.now() + 20_000);
+        queue = queue;
         return;
       }
-      if (e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429) {
+      if (e instanceof ApiError && isFinalRefusal(e.status)) {
         item.status = 'error'; item.error = `${errMsg} — kept here; save a copy or contact the host`;
-        item.blocked = true; queue = queue; uploading = false; processQueue(); return;
+        item.blocked = true; queue = queue; return;
       }
       uploadWaiting = true;
       item.retries = (item.retries || 0) + 1;
@@ -3481,10 +3521,10 @@
         { error: e, outcome: item.retries <= MAX_UPLOAD_RETRIES ? 'retrying' : 'gave-up' as const });
       if (item.retries <= MAX_UPLOAD_RETRIES) {
         // Auto-retry with a short backoff — the guest doesn't need to reopen the queue.
+        // It steps aside for its delay; the queue sends the next capture meanwhile.
         item.status = 'pending'; item.error = undefined;
-        queue = queue; uploading = false;
-        const secs = Math.min(15, Math.ceil(1.5 * item.retries));
-        setTimeout(() => processQueue(), secs * 1000);
+        item.nextAttemptAt = Date.now() + retryDelayMs(item.retries);
+        queue = queue;
         return;
       }
       // Gave up after several tries — keep the photo and let them retry manually from the queue.
@@ -3498,14 +3538,14 @@
       // over it — and it would have been wrong if it had landed: moving this item to 'error' already
       // drops it out of pendingUploads, so the shot comes back on its own and the bump double-counted.
     }
-    queue = queue; uploading = false;
-    processQueue();
+    queue = queue;
   }
 
   // Re-queue a failed upload (manual retry from the queue drawer).
   function retryItem(item: QueueItem) {
     if (item.status !== 'error') return;
     item.status = 'pending'; item.error = undefined; item.retries = 0; item.blocked = false;   // fresh round of auto-retries
+    item.nextAttemptAt = undefined;
     queue = queue;
     processQueue();
   }
