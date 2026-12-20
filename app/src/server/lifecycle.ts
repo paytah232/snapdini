@@ -8,6 +8,7 @@ import { amountDueCents, CURRENCY } from './billing';
 import { ensureHostReward } from './host-reward';
 import { optionalSendDecision, prefsUrlFor } from './email-prefs';
 import { guestSweep } from './guest-delivery';
+import { pendingUploadsSweep } from './pending-uploads';
 import { skipWriteSweep } from './readonly';
 
 // Customer lifecycle emails, run in-process on a timer (same shape as the retention sweep). Welcome
@@ -339,6 +340,10 @@ async function sweep(): Promise<void> {
   // any of it could have been promised on anyway. Its own errors are caught inside, so one
   // unreadable event cannot take the host-side sweep down with it.
   await guestSweep(now);
+
+  // PHOTOS STILL ON PHONES — guests whose shots never arrived, and the host after the event
+  // (pending-uploads.ts). Catches its own errors per event, like the guest sweep.
+  await pendingUploadsSweep(now, { ownerOf: eventWithOwner });
 }
 
 export function startLifecycle(): void {

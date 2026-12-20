@@ -9,11 +9,13 @@ import fs from 'fs';
 import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
+import { guestUploadLimits } from './guest-upload-limit';
+import { cspReportLines } from './csp-report';
 import { requireTurnstile, turnstileSiteKey, turnstileEnabled } from './turnstile';
 import { v4 as uuidv4 } from 'uuid';
 import { and, eq, or } from 'drizzle-orm';
 import { db, init } from './db';
-import { events, photos } from './schema';
+import { events, participants, photos } from './schema';
 import { stripImageMetadata, stripImageMetadataPng, backfillThumbnails, backfillPlaybackProxies } from './images';
 import { start as startCleanup } from './cleanup';
 import { startLifecycle } from './lifecycle';
@@ -31,7 +33,7 @@ import eventsRoutes, { requireOrganizer } from './routes/events';
 import guestsRoutes, { mailgunWebhookHandler } from './routes/guests';
 import { startReadOnlyWatch, isReadOnly, blockedByReadOnly, READ_ONLY_BODY, skipWriteSweep } from './readonly';
 import participantsRoutes from './routes/participants';
-import photosRoutes, { DELETE_WINDOW_SECONDS } from './routes/photos';
+import photosRoutes, { DELETE_WINDOW_SECONDS, VIDEO_HARD_MAX_SECS } from './routes/photos';
 import facesRoutes from './routes/faces';
 import billingRoutes, { stripeWebhookHandler } from './routes/billing';
 import contactRoutes from './routes/contact';
@@ -157,11 +159,14 @@ const GUEST_READ = [
   // single upload. Exactly the reveal-day outage this exemption list exists to prevent.
   /^\/photos\/[^/]+\/hearts$/,
 ];
+// Upload POSTs from a proven guest are counted per guest, not per venue IP (guest-upload-limit.ts).
+const guestUploads = guestUploadLimits(async (token) =>
+  (await db.select({ id: participants.id }).from(participants).where(eq(participants.sessionToken, token)).limit(1))[0]?.id ?? null);
 const apiBackstop = rateLimit({
   windowMs: 60 * 1000, limit: Number(process.env.API_RATE_LIMIT || 600),
   standardHeaders: 'draft-7', legacyHeaders: false,
   message: { error: 'Too many requests — slow down.' },
-  skip: (req) => req.method === 'GET' && GUEST_READ.some((re) => re.test(req.path)),
+  skip: (req) => (req.method === 'GET' && GUEST_READ.some((re) => re.test(req.path))) || guestUploads.isGuestUpload(req),
 });
 // Tighter limit for endpoints that send email or create Stripe sessions (abuse-prone).
 const emailLimiter = rateLimit({
@@ -234,12 +239,6 @@ const cspReportLimiter = rateLimit({
   // spend a body on it.
   handler: (_req, res) => res.status(204).end(),
 });
-/** Origin only — drops path, query and any token living in either. */
-const originOf = (u: unknown): string => {
-  const raw = String(u ?? '').trim();
-  if (!raw || raw.startsWith('data:') || raw.startsWith('blob:')) return raw.slice(0, 16);
-  try { return new URL(raw).origin; } catch { return raw.slice(0, 40); }
-};
 app.post('/api/csp-report', cspReportLimiter,
   express.json({ type: ['application/csp-report', 'application/reports+json', 'application/json'], limit: '64kb' }),
   // A payload over the cap threw, reached the error handler and came back 413 — which a browser
@@ -253,25 +252,11 @@ app.post('/api/csp-report', cspReportLimiter,
     return next(err);
   },
   (req: Request, res: Response) => {
-    // Two shapes: the old `{"csp-report": {...}}` and the Reporting API's `[{ body: {...} }]`.
-    const body = req.body as Record<string, unknown> | Array<Record<string, unknown>>;
-    const reports = Array.isArray(body)
-      ? body.map((r) => (r?.body ?? r) as Record<string, unknown>)
-      : [((body?.['csp-report'] ?? body) as Record<string, unknown>)];
-    for (const r of reports.slice(0, 5)) {
-      if (!r) continue;
-      const directive = String(r.effectiveDirective ?? r['effective-directive'] ??
-                               r.violatedDirective ?? r['violated-directive'] ?? '?').slice(0, 40);
-      const blocked = originOf(r.blockedURL ?? r['blocked-uri']);
-      let docPath = '?';
-      try { docPath = new URL(String(r.documentURL ?? r['document-uri'] ?? '')).pathname.slice(0, 60); }
-      catch { /* leave it unknown rather than log a half-parsed URL */ }
-      console.log(`[csp] ${directive} blocked=${blocked} on=${docPath}`);
-    }
+    for (const line of cspReportLines(req.body, req.get('content-type'))) console.log(line);   // csp-report.ts
     res.status(204).end();
   });
 
-app.use('/api', apiBackstop);
+app.use('/api', guestUploads.identify, apiBackstop, guestUploads.perGuest);
 // Contact form: a real person files one enquiry, not five an hour. Only worth having now that
 // req.ip resolves to the actual visitor — before the Cloudflare/Traefik real-IP fix this bucketed
 // every submission on earth together and was therefore useless.
@@ -432,7 +417,7 @@ app.get('/api/config', (_req, res) => {
     videoMaxSeconds: parseInt(process.env.VIDEO_MAX_SECONDS || '0'),
     // Absolute ceiling for an uploaded clip. The event's own videoSeconds is a PRICE tier, not a
     // technical limit — over-length clips are kept (see photos.ts), so the client must not block on it.
-    videoHardMaxSeconds: parseInt(process.env.VIDEO_HARD_MAX_SECONDS || '600'),
+    videoHardMaxSeconds: VIDEO_HARD_MAX_SECS,
     // Whether this deployment can do face matching at all. A boolean, never the URL — the privacy
     // policy keys off it, because describing a feature a self-hoster does not run is simply untrue.
     faceMatchingAvailable: !!(process.env.MACHINE_LEARNING_URL || '').trim(),

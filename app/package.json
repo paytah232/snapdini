@@ -8,7 +8,8 @@
     "start": "tsx src/server/index.ts",
     "dev": "tsx watch src/server/index.ts",
     "typecheck": "tsc --noEmit",
-    "test:unit": "tsx --test src/server/__tests__/*.test.ts"
+    "test:unit": "tsx --test src/server/__tests__/*.test.ts",
+    "test:db": "tsx --test src/server/__tests__/db/*.test.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1149.0",

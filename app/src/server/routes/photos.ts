@@ -35,7 +35,16 @@ router.use((req,res,next) => {
 import { INCOMING_DIR, eventRelPath } from '../paths';
 import { media, listingFor, invalidateListing, archiveSource, keyDir, keyName, __resetListingCache as resetListings, type Listing, type Checkout } from '../media';
 const MAX_PHOTO_MB   = parseInt(process.env.MAX_FILE_SIZE_MB || '64'); // headroom for an 8K still at max quality (q100/4:4:4)
-const MAX_VIDEO_MB   = parseInt(process.env.MAX_VIDEO_SIZE_MB || '8192'); // plans for 90s 8K clips (multi-GB)
+// No size cap on a video unless an operator sets one (owner decision 2026-12-20): a guest's own
+// edit of the night can be several GB, and the chunked path carries any size in at most 2000
+// pieces. What a clip may be is a matter of its LENGTH (VIDEO_HARD_MAX_SECONDS, below), not bytes.
+const MAX_VIDEO_MB   = parseInt(process.env.MAX_VIDEO_SIZE_MB || '0');   // 0 = no cap
+/** The byte cap for one finished upload of this type, or Infinity. */
+const maxBytesFor = (isVideo: boolean) => isVideo ? (MAX_VIDEO_MB > 0 ? MAX_VIDEO_MB * 1024 * 1024 : Infinity) : MAX_PHOTO_MB * 1024 * 1024;
+const tooLarge = (isVideo: boolean) => `${isVideo ? 'Video' : 'Photo'} too large (max ${isVideo ? MAX_VIDEO_MB : MAX_PHOTO_MB} MB)`;
+// One request's body: a piece, or a whole capture sent in one go. Cloudflare refuses a request over
+// ~100 MB before it reaches us, so this is the real ceiling whatever we set; larger goes in pieces.
+const CHUNK_MAX_MB = 100;
 const VIDEO_MAX_SECS = parseInt(process.env.VIDEO_MAX_SECONDS || '0');
 // Video LENGTH policy. The event's purchased seconds are a pricing ladder (10s/30s/60s/90s), not a
 // technical limit, so enforcing them to the second punishes the people who actually paid: a phone
@@ -66,7 +75,8 @@ const DELETE_WINDOW_MS = DELETE_WINDOW_SECONDS * 1000;
 // roll into unlimited retries.
 const DELETE_CONFIRM_GRACE_MS = parseInt(process.env.PHOTO_DELETE_CONFIRM_GRACE_SECONDS || '15') * 1000;
 const VIDEO_GRACE_SECS    = parseInt(process.env.VIDEO_GRACE_SECONDS || '0');
-const VIDEO_HARD_MAX_SECS = parseInt(process.env.VIDEO_HARD_MAX_SECONDS || '600');
+// 30 minutes (owner decision 2026-12-20; was 10): long enough for a guest's own edit of the night.
+export const VIDEO_HARD_MAX_SECS = parseInt(process.env.VIDEO_HARD_MAX_SECONDS || '1800');
 
 const VIDEO_EXT_RE = /\.(mp4|webm|mov|m4v|3gp|mkv)$/i;
 const IMAGE_EXT_RE = /\.(jpe?g|png|webp|gif|heic|heif|bmp)$/i;
@@ -94,7 +104,7 @@ const storage = multer.diskStorage({
 
 const upload = multer({
   storage,
-  limits: { fileSize: Math.max(MAX_PHOTO_MB, MAX_VIDEO_MB) * 1024 * 1024 },
+  limits: { fileSize: Math.max(MAX_PHOTO_MB, CHUNK_MAX_MB) * 1024 * 1024 },
   fileFilter(req, file, cb) {
     // Accept by MIME or by a known media extension (covers missing/odd MIME from mobile).
     if (file.mimetype.startsWith('image/') || file.mimetype.startsWith('video/')
@@ -2370,8 +2380,7 @@ router.post('/', upload.single('photo'), async (req: Request, res: Response) => 
 
   const isVideo = isVideoUpload(req.file);
   // multer's single fileSize limit is the larger (video) cap; enforce the smaller PHOTO cap here.
-  const perTypeMaxMb = isVideo ? MAX_VIDEO_MB : MAX_PHOTO_MB;
-  if (req.file.size > perTypeMaxMb * 1024 * 1024) { fs.unlinkSync(req.file.path); return res.status(413).json({ error: `${isVideo ? 'Video' : 'Photo'} too large (max ${perTypeMaxMb} MB)` }); }
+  if (req.file.size > maxBytesFor(isVideo)) { fs.unlinkSync(req.file.path); return res.status(413).json({ error: tooLarge(isVideo) }); }
 
   const participant = await participantForUpload(sessionToken);
   if (!participant) { fs.unlinkSync(req.file.path); return res.status(403).json({ error: 'Invalid session' }); }
@@ -2401,11 +2410,11 @@ router.post('/', upload.single('photo'), async (req: Request, res: Response) => 
 // ~100MB). Client splits the blob into parts and POSTs each to /chunk; /complete reassembles them
 // and runs the SAME gating + finalize as a normal upload. ──────────────────────────────────────
 
-const CHUNK_MAX_MB = 100;
 const SAFE_UPLOAD_ID = /^[A-Za-z0-9_-]{8,64}$/;
-// Upper bound on part count. The client slices into ~5MB parts for resilient/resumable uploads;
-// divide by 4 (below the client size) so the bound tolerates smaller-than-expected parts, plus margin.
-const MAX_CHUNKS = Math.ceil(MAX_VIDEO_MB / 4) + 16;
+// How many parts one upload may have. The camera never cuts more than 2000 (web uploadPlan.ts
+// MAX_PIECES): it makes the parts bigger instead, up to the 100 MB a request can carry, so any size
+// fits — 2000 × 100 MB. A fixed number, not derived from a size cap, now that videos have none.
+const MAX_CHUNKS = 2000 + 16;
 const uploadPartsDir = (uploadId: string) => path.join(INCOMING_DIR, `chunks-${uploadId}`);
 
 /** Is the staged upload REALLY a clip — according to its own bytes?
@@ -2542,8 +2551,7 @@ router.post('/complete', async (req: Request, res: Response) => {
     try { totalBytes += fs.statSync(path.join(dir, String(i))).size; } catch { missing.push(i); }
   }
   if (missing.length) return res.status(409).json({ error: 'Missing chunks', missing });   // client resends these
-  const perTypeMaxMb = isVideo ? MAX_VIDEO_MB : MAX_PHOTO_MB;
-  if (totalBytes > perTypeMaxMb * 1024 * 1024) { wipe(); return res.status(413).json({ error: `${isVideo ? 'Video' : 'Photo'} too large (max ${perTypeMaxMb} MB)` }); }
+  if (totalBytes > maxBytesFor(isVideo)) { wipe(); return res.status(413).json({ error: tooLarge(isVideo) }); }
 
   const safeExt = /^(mp4|webm|mov|m4v|jpe?g|png|webp)$/i.test(String(ext || '')) ? String(ext).toLowerCase() : (isVideo ? 'mp4' : 'jpg');
   const staged = path.join(INCOMING_DIR, `${uuidv4()}.${safeExt}`);

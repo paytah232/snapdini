@@ -26,7 +26,7 @@ describe('an upload refused because the database is read-only', () => {
   });
 
   it('pauses rather than failing: no toast, no error state, no retry limit', () => {
-    const c = CAMERA.slice(CAMERA.indexOf('async function processQueue'));
+    const c = CAMERA.slice(CAMERA.indexOf('async function uploadOne'));
     expect(c).toMatch(/if \(temporaryFailure\(e\)\)/);
     const branch = c.slice(c.indexOf('if (temporaryFailure(e))'));
     const body = branch.slice(0, branch.indexOf('if (e instanceof ApiError'));

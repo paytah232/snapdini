@@ -43,8 +43,8 @@ import {
   accountWelcomeEmail, activationNudgeEmail, welcomeEmail, checkinEmail, surveyEmail,
   type LifecycleView,
 } from '../lifecycle-emails';
-import { eventEndEmail, releaseReminderEmail, photosLiveEmail } from '../guest-emails';
-import { galleryLinkEmail, cohostInviteEmail, emptyScopeEmail, guestInviteEmail } from '../inline-emails';
+import { eventEndEmail, releaseReminderEmail, photosLiveEmail, photosWaitingEmail } from '../guest-emails';
+import { galleryLinkEmail, cohostInviteEmail, emptyScopeEmail, guestInviteEmail, photosWaitingHostEmail } from '../inline-emails';
 
 // Located by walking up for the app directory, the same way suppression-chokepoint.test.ts does and
 // for the same reason its comment gives: this package's tsconfig sets module=commonjs, where
@@ -115,6 +115,11 @@ const MESSAGES: Message[] = [
   { id: '19-host-no-favourites', ...emptyScopeEmail({ eventName: EVENT, scope: 'favourites', moderationEnabled: false, waiting: 12, reviewUrl: `${BASE}/admin/ABC/review` }) },
   { id: '20-host-nothing-approved', ...emptyScopeEmail({ eventName: EVENT, scope: 'all', moderationEnabled: true, waiting: 12, reviewUrl: `${BASE}/admin/ABC/review` }) },
   { id: '21-host-no-photos', ...emptyScopeEmail({ eventName: EVENT, scope: 'all', moderationEnabled: false, waiting: 1, reviewUrl: `${BASE}/admin/ABC/review` }) },
+  { id: '22-guest-photos-waiting', ...photosWaitingEmail({ ...guestView, waiting: 3, cameraUrl: `${BASE}/e/sample` }) },
+  { id: '23-host-photos-waiting', ...photosWaitingHostEmail({ ownerName: 'Priya', eventName: EVENT,
+      guests: [{ name: 'Marcus Lee', waiting: 7 }, { name: 'Ana & Co', waiting: 1 }],
+      cameraUrl: `${BASE}/e/sample`, emailedGuests: 1, acceptUntil: NOW + 20 * DAY, timezone: 'Australia/Brisbane',
+      manageUrl: `${BASE}/admin/ABC` }) },
 ];
 
 // ── Helpers ──────────────────────────────────────────────────────────────────

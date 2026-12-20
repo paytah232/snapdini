@@ -1,6 +1,7 @@
 /// <reference types="@sveltejs/kit" />
 /// <reference lib="webworker" />
 import { build, files, version } from '$service-worker';
+import { installUploadSync } from '$lib/uploadWorker';
 
 // Offline app shell: precache the built app + static files so the camera/app loads with NO
 // network once it's been opened — pairs with the IndexedDB capture queue (captures persist
@@ -9,6 +10,9 @@ const sw = self as unknown as ServiceWorkerGlobalScope;
 const CACHE_PREFIX = 'snapdini-main-';
 const CACHE = `${CACHE_PREFIX}${version}`;
 const PRECACHE = [...build, ...files].filter((path) => path !== '/guest' && !path.startsWith('/guest/'));
+
+// Background Sync: finish a closed camera's uploads when the phone is next online (uploadWorker.ts).
+installUploadSync(sw);
 
 sw.addEventListener('install', (event) => {
   // Let existing cameras finish on their loaded build, including pending uploads. The browser
