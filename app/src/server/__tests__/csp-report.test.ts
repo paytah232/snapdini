@@ -14,7 +14,7 @@ const SRC = fs.readFileSync(path.join(__dirname, '..', 'index.ts'), 'utf8');
 // appears in a comment further up, so a plain indexOf finds that one and the slice runs backwards
 // — producing an empty string that every assertion below then "fails" against for the wrong reason.
 const START = SRC.indexOf("app.post('/api/csp-report'");
-const handler = SRC.slice(START, SRC.indexOf("app.use('/api', apiBackstop)", START));
+const handler = SRC.slice(START, SRC.indexOf("app.use('/api', identifyUploadingGuest, apiBackstop", START));
 // If either marker ever moves, say so here rather than letting every test fail as a mystery.
 if (START < 0 || !handler) throw new Error('csp-report handler not found in index.ts — update the markers');
 

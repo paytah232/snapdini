@@ -2403,9 +2403,12 @@ router.post('/', upload.single('photo'), async (req: Request, res: Response) => 
 
 const CHUNK_MAX_MB = 100;
 const SAFE_UPLOAD_ID = /^[A-Za-z0-9_-]{8,64}$/;
-// Upper bound on part count. The client slices into ~5MB parts for resilient/resumable uploads;
-// divide by 4 (below the client size) so the bound tolerates smaller-than-expected parts, plus margin.
-const MAX_CHUNKS = Math.ceil(MAX_VIDEO_MB / 4) + 16;
+// Upper bound on part count. The client cut 5 MB parts until 2026-12 and now cuts ~1 MB (512 KB on a
+// slow connection), growing its parts so that no upload needs more than 2000 of them (web
+// uploadPlan.ts MAX_PIECES). So: enough 512 KB parts for the largest file this server accepts, capped
+// at the 2000 the client never exceeds, plus margin. The old `MAX_VIDEO_MB / 4` assumed 4 MB parts
+// and would refuse a 1 MB-part clip on any server with a modest MAX_VIDEO_SIZE_MB (200 MB → 66 parts).
+const MAX_CHUNKS = Math.min(2000, Math.ceil(Math.max(MAX_VIDEO_MB, MAX_PHOTO_MB) * 2)) + 16;
 const uploadPartsDir = (uploadId: string) => path.join(INCOMING_DIR, `chunks-${uploadId}`);
 
 /** Is the staged upload REALLY a clip — according to its own bytes?

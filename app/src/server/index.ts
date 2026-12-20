@@ -13,7 +13,7 @@ import { requireTurnstile, turnstileSiteKey, turnstileEnabled } from './turnstil
 import { v4 as uuidv4 } from 'uuid';
 import { and, eq, or } from 'drizzle-orm';
 import { db, init } from './db';
-import { events, photos } from './schema';
+import { events, participants, photos } from './schema';
 import { stripImageMetadata, stripImageMetadataPng, backfillThumbnails, backfillPlaybackProxies } from './images';
 import { start as startCleanup } from './cleanup';
 import { startLifecycle } from './lifecycle';
@@ -157,11 +157,54 @@ const GUEST_READ = [
   // single upload. Exactly the reveal-day outage this exemption list exists to prevent.
   /^\/photos\/[^/]+\/hearts$/,
 ];
+/* UPLOADS FROM A REAL GUEST ARE COUNTED PER GUEST, NOT PER VENUE.
+ *
+ *  The camera now sends media in ~1 MB pieces (it was 5 MB), because a weak phone signal drops a
+ *  5 MB request part-way through and loses the lot: December 2026, a 150-guest event, three guests on
+ *  mobile data left 11 photos on their phones after every attempt died at 10-49 seconds. Smaller
+ *  pieces fix that and cost requests: a 6 MB photo is now seven POSTs instead of three. Through the
+ *  per-IP backstop, a venue on one Wi-Fi address would then hit 600/min at roughly 85 photos a
+ *  minute, which is a reveal-free but perfectly ordinary dance floor.
+ *
+ *  So an upload POST that carries the session token of a real participant skips the IP backstop and
+ *  meets its own limit keyed by that participant. The token is checked against the database before
+ *  it is believed (cached a minute so a 200-piece clip is not 200 lookups); anything else — no token,
+ *  a made-up one — stays on the IP backstop exactly as before, so this opens nothing to an outsider. */
+const GUEST_UPLOAD_PATHS = new Set(['/photos', '/photos/chunk', '/photos/complete']);
+const GUEST_UPLOAD_LIMIT = 600;   // per guest per minute: ~600 MB/min of pieces, far above any phone
+const uploadGuestCache = new Map<string, { id: string | null; until: number }>();
+const uploadGuests = new WeakMap<Request, string>();
+async function uploadingGuest(req: Request): Promise<string | null> {
+  if (req.method !== 'POST' || !GUEST_UPLOAD_PATHS.has(req.path)) return null;
+  const token = req.get('x-session-token');
+  if (!token || token.length > 200) return null;
+  const now = Date.now();
+  const hit = uploadGuestCache.get(token);
+  if (hit && hit.until > now) return hit.id;
+  const [row] = await db.select({ id: participants.id }).from(participants)
+    .where(eq(participants.sessionToken, token)).limit(1);
+  // A miss is cached briefly too, so a client hammering with a bad token costs one lookup a burst.
+  if (uploadGuestCache.size > 5000) uploadGuestCache.clear();
+  uploadGuestCache.set(token, { id: row?.id ?? null, until: now + (row ? 60_000 : 10_000) });
+  return row?.id ?? null;
+}
+const identifyUploadingGuest = async (req: Request, _res: Response, next: NextFunction) => {
+  try { const id = await uploadingGuest(req); if (id) uploadGuests.set(req, id); }
+  catch { /* unknown guest: the IP backstop below applies, as it always did */ }
+  next();
+};
+const guestUploadLimiter = rateLimit({
+  windowMs: 60 * 1000, limit: GUEST_UPLOAD_LIMIT,
+  standardHeaders: 'draft-7', legacyHeaders: false,
+  message: { error: 'Too many requests — slow down.' },
+  skip: (req) => !uploadGuests.has(req),
+  keyGenerator: (req) => `guest:${uploadGuests.get(req)}`,
+});
 const apiBackstop = rateLimit({
   windowMs: 60 * 1000, limit: Number(process.env.API_RATE_LIMIT || 600),
   standardHeaders: 'draft-7', legacyHeaders: false,
   message: { error: 'Too many requests — slow down.' },
-  skip: (req) => req.method === 'GET' && GUEST_READ.some((re) => re.test(req.path)),
+  skip: (req) => (req.method === 'GET' && GUEST_READ.some((re) => re.test(req.path))) || uploadGuests.has(req),
 });
 // Tighter limit for endpoints that send email or create Stripe sessions (abuse-prone).
 const emailLimiter = rateLimit({
@@ -284,7 +327,7 @@ app.post('/api/csp-report', cspReportLimiter,
     res.status(204).end();
   });
 
-app.use('/api', apiBackstop);
+app.use('/api', identifyUploadingGuest, apiBackstop, guestUploadLimiter);
 // Contact form: a real person files one enquiry, not five an hour. Only worth having now that
 // req.ip resolves to the actual visitor — before the Cloudflare/Traefik real-IP fix this bucketed
 // every submission on earth together and was therefore useless.
