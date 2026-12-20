@@ -80,3 +80,15 @@ describe('the face-matching boot line', () => {
     assert.match(boot, /privacy review is signed off/);
   });
 });
+
+describe('an unreadable CSP report', () => {
+  test('logs its shape, never its values', () => {
+    // 120 of 306 reports in three days logged as "? blocked= on=?". The replacement line names the
+    // report type, content type and key NAMES so the shape can be learned — and no value, since any
+    // value may be a URL holding a join code.
+    assert.match(handler, /\[csp\] unreadable type=/);
+    assert.match(handler, /Object\.keys\(o\)/);
+    const line = handler.slice(handler.indexOf('[csp] unreadable'), handler.indexOf('continue;', handler.indexOf('[csp] unreadable')));
+    assert.ok(!/documentURL|blockedURL|document-uri|blocked-uri/.test(line), 'the unreadable line must not print URLs');
+  });
+});

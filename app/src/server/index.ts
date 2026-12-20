@@ -266,6 +266,19 @@ app.post('/api/csp-report', cspReportLimiter,
       let docPath = '?';
       try { docPath = new URL(String(r.documentURL ?? r['document-uri'] ?? '')).pathname.slice(0, 60); }
       catch { /* leave it unknown rather than log a half-parsed URL */ }
+      // A report with none of the fields above used to log as "[csp] ? blocked= on=?" — 120 of 306
+      // lines over three days in December 2026, saying nothing about what they were. Say what SHAPE
+      // arrived instead: the report's own `type` and the NAMES of its keys, never their values (a
+      // value can be a URL carrying a join code). That is enough to teach this parser the shape.
+      if (directive === '?' && !blocked && docPath === '?') {
+        const outer = (Array.isArray(body) ? body[0] : body) as Record<string, unknown> | undefined;
+        const kind = String(outer?.type ?? '-').replace(/[^\w-]/g, '').slice(0, 30) || '-';
+        const keys = (o: unknown) => (o && typeof o === 'object' ? Object.keys(o) : [])
+          .map((k) => k.replace(/[^\w-]/g, '').slice(0, 24)).slice(0, 12).join(',') || '-';
+        const ct = String(req.get('content-type') ?? '-').split(';')[0].replace(/[^\w/+.-]/g, '').slice(0, 40);
+        console.log(`[csp] unreadable type=${kind} ct=${ct} keys=${keys(outer)} body=${keys(r)}`);
+        continue;
+      }
       console.log(`[csp] ${directive} blocked=${blocked} on=${docPath}`);
     }
     res.status(204).end();
