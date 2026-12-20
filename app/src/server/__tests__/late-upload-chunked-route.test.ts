@@ -60,9 +60,9 @@ process.env.UPLOADS_DIR = TMP;
 process.env.VIDEO_HARD_MAX_SECONDS = '600';
 process.env.VIDEO_GRACE_SECONDS = '0';
 process.env.VIDEO_MAX_SECONDS = '0';
-// The largest clip this server accepts, which sizes how many pieces an upload may have. 400 MB is
-// small enough that the pre-2026-12 rule (one piece per 4 MB, so 116) would refuse the camera's
-// ~1 MB pieces, and that is the case the piece-limit tests below exist for.
+// An operator-set video cap. Videos have none by default (2026-12-20); this pins one so the tests
+// below can show that a cap, when set, still refuses — and that it no longer shrinks how many
+// pieces an upload may have (the old rule, one piece per 4 MB of cap, allowed this server 116).
 process.env.MAX_VIDEO_SIZE_MB = '400';
 
 after(() => { try { fs.rmSync(TMP, { recursive: true, force: true }); } catch { /* */ } });
@@ -651,21 +651,33 @@ describe('POST /chunk does not gate on the event window, and /complete is why it
   });
 });
 
-describe('how many pieces an upload may have', () => {
-  // The camera cuts media into ~1 MB pieces (512 KB on a slow connection; uploadPlan.ts), at most
-  // 2000 of them. The server must admit every piece of the largest clip it accepts cut that way.
-  test('the largest clip, in 512 KB pieces: its last piece is staged', async () => {
+describe('how many pieces an upload may have, and how big it may be', () => {
+  // The camera never cuts more than 2000 pieces (uploadPlan.ts MAX_PIECES); a bigger file gets bigger
+  // pieces. So 2000 is admitted whatever size cap is set, and much beyond it is not.
+  test('the 2000th piece is staged, even under a small video cap', async () => {
     const uploadId = nextUploadId();
-    const total = 400 * 2;   // 400 MB in 512 KB pieces
-    const part = await postChunk({ sessionToken: SESSION, uploadId, index: String(total - 1), total: String(total) });
+    const part = await postChunk({ sessionToken: SESSION, uploadId, index: '1999', total: '2000' });
     assert.equal(part.code, 200, JSON.stringify(part.body));
     fs.rmSync(partsDir(uploadId), { recursive: true, force: true });
   });
-  test('but an upload claiming far more pieces than that is refused, and its bytes dropped', async () => {
+  test('an upload claiming far more pieces is refused, and its bytes dropped', async () => {
     const uploadId = nextUploadId();
-    const part = await postChunk({ sessionToken: SESSION, uploadId, index: '0', total: String(400 * 2 + 17) });
+    const part = await postChunk({ sessionToken: SESSION, uploadId, index: '0', total: '2017' });
     assert.equal(part.code, 400);
     assert.ok(!fs.existsSync(part.staged), 'the refused part was left in the incoming directory');
+  });
+  test('a cap an operator sets is enforced on the whole clip, and its parts reclaimed', async () => {
+    closedMsAgo(-60 * 60_000);   // event still open: the size is the only thing in question
+    const uploadId = nextUploadId();
+    fs.mkdirSync(partsDir(uploadId), { recursive: true });
+    fs.writeFileSync(path.join(partsDir(uploadId), '0'), FTYP + 'clip');
+    // Two sparse 250 MB parts: 500 MB on paper, nothing on disk.
+    for (const i of [1, 2]) { const f = path.join(partsDir(uploadId), String(i)); fs.writeFileSync(f, ''); fs.truncateSync(f, 250 * 1024 * 1024); }
+    const done = await postComplete({ uploadId, total: 3, ext: 'mp4', mediaType: 'video', capturedAt: Date.now() - 60_000, durationSecs: 30 });
+    assert.equal(done.code, 413, JSON.stringify(done.body));
+    assert.deepEqual(done.body, { error: 'Video too large (max 400 MB)' });
+    assert.ok(!fs.existsSync(partsDir(uploadId)), 'the refused upload left its parts behind');
+    nothingWasInserted();
   });
 });
 

@@ -33,7 +33,7 @@ import eventsRoutes, { requireOrganizer } from './routes/events';
 import guestsRoutes, { mailgunWebhookHandler } from './routes/guests';
 import { startReadOnlyWatch, isReadOnly, blockedByReadOnly, READ_ONLY_BODY, skipWriteSweep } from './readonly';
 import participantsRoutes from './routes/participants';
-import photosRoutes, { DELETE_WINDOW_SECONDS } from './routes/photos';
+import photosRoutes, { DELETE_WINDOW_SECONDS, VIDEO_HARD_MAX_SECS } from './routes/photos';
 import facesRoutes from './routes/faces';
 import billingRoutes, { stripeWebhookHandler } from './routes/billing';
 import contactRoutes from './routes/contact';
@@ -417,7 +417,7 @@ app.get('/api/config', (_req, res) => {
     videoMaxSeconds: parseInt(process.env.VIDEO_MAX_SECONDS || '0'),
     // Absolute ceiling for an uploaded clip. The event's own videoSeconds is a PRICE tier, not a
     // technical limit — over-length clips are kept (see photos.ts), so the client must not block on it.
-    videoHardMaxSeconds: parseInt(process.env.VIDEO_HARD_MAX_SECONDS || '600'),
+    videoHardMaxSeconds: VIDEO_HARD_MAX_SECS,
     // Whether this deployment can do face matching at all. A boolean, never the URL — the privacy
     // policy keys off it, because describing a feature a self-hoster does not run is simply untrue.
     faceMatchingAvailable: !!(process.env.MACHINE_LEARNING_URL || '').trim(),
